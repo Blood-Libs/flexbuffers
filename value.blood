@@ -1,0 +1,141 @@
+/// Dynamic owned FlexBuffers AST (`FlexValue` & `FlexEntry`) and lossless conversions
+/// between zero-copy `Reader` handles, `FlexValue` trees, and binary FlexBuffers payloads.
+namespace flexbuffers
+
+/// One owned `(key, value)` entry inside a `FlexValue.Map`.
+@derive(Eq, Show)
+pub struct FlexEntry {
+    pub key: str,
+    pub value: FlexValue,
+}
+
+/// Owned dynamic representation of any FlexBuffers value.
+@derive(Eq, Show)
+pub enum FlexValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    String(str),
+    Key(str),
+    Blob(Vec<u8>),
+    Vector(Vec<FlexValue>),
+    Map(Vec<FlexEntry>),
+}
+
+/// Constructs a `FlexEntry`.
+@inline
+pub fn FlexEntry.new(move key: str, move value: FlexValue) -> FlexEntry {
+    FlexEntry { key: move key, value: move value }
+}
+
+/// Decodes a `Reader` into an owned `FlexValue` tree under `opts` (enforcing `max_depth` & `max_nodes`).
+priv fn reader_to_value_inner(r: Reader, depth: u64, opts: ValidateOptions, mut remaining_nodes: u64) -> FlexValue fails { FlexError } {
+    if depth > opts.max_depth {
+        fail FlexError.MaxDepthExceeded { max_depth: opts.max_depth }
+    }
+    if remaining_nodes == 0u64 {
+        fail FlexError.NodeLimitExceeded { max_nodes: opts.max_nodes }
+    }
+    remaining_nodes -= 1u64
+
+    match r.flexbuffer_type() {
+        .Null => .Null,
+        .Bool => .Bool(r.get_bool()?),
+        .Int => .Int(r.get_i64()?),
+        .UInt => .UInt(r.get_u64()?),
+        .Float => .Float(r.get_f64()?),
+        .String => .String(r.get_str()?),
+        .Key => .Key(r.get_key()?),
+        .Blob => .Blob(r.get_blob()?),
+        .Map => {
+            let m: MapReader = r.get_map()?
+            let n: u64 = m.len()
+            let entries: Vec<FlexEntry> = Vec.with_capacity<FlexEntry>(n)
+            for i in 0u64..n {
+                let k: str = m.key_str_at(i)?
+                let child_r: Reader = m.value_at(i)?
+                let v: FlexValue = reader_to_value_inner(child_r, depth + 1u64, opts, mut remaining_nodes)?
+                entries.push(FlexEntry { key: move k, value: move v })
+            }
+            .Map(move entries)
+        },
+        ty if ty.is_vector() => {
+            let v: VectorReader = r.get_vector()?
+            let n: u64 = v.len()
+            let items: Vec<FlexValue> = Vec.with_capacity<FlexValue>(n)
+            for i in 0u64..n {
+                let child_r: Reader = v.idx(i)?
+                let elem: FlexValue = reader_to_value_inner(child_r, depth + 1u64, opts, mut remaining_nodes)?
+                items.push(move elem)
+            }
+            .Vector(move items)
+        },
+        _ => fail FlexError.InvalidPackedType { byte: pack_type(r.flexbuffer_type(), r.bitwidth()) },
+    }
+}
+
+/// Converts a zero-copy `Reader` into an owned `FlexValue` using default validation limits (`max_depth = 64`).
+pub fn to_value(r: Reader) -> FlexValue fails { FlexError } {
+    to_value_with_options(r, ValidateOptions.default())?
+}
+
+/// Converts a zero-copy `Reader` into an owned `FlexValue` under explicit `opts`.
+pub fn to_value_with_options(r: Reader, opts: ValidateOptions) -> FlexValue fails { FlexError } {
+    let remaining: u64 = opts.max_nodes
+    reader_to_value_inner(r, 0u64, opts, mut remaining)?
+}
+
+/// Pushes an owned/borrowed `FlexValue` into `b` recursively (enforcing `max_depth`).
+priv fn push_value_depth(mut b: Builder, val: FlexValue, depth: u64, max_depth: u64) fails { FlexError } {
+    if depth > max_depth {
+        fail FlexError.MaxDepthExceeded { max_depth }
+    }
+    match val {
+        .Null => b.push_null(),
+        .Bool(x) => b.push_bool(x),
+        .Int(x) => b.push_i64(x),
+        .UInt(x) => b.push_u64(x),
+        .Float(x) => b.push_f64(x),
+        .String(s) => b.push_str(s),
+        .Key(k) => b.push_key(k)?,
+        .Blob(bs) => b.push_blob(bs.view_of()),
+        .Vector(items) => {
+            b.start_vector()
+            for i in 0u64..items.len() {
+                if items.get_view(i) is .Some(elem) {
+                    push_value_depth(mut b, elem, depth + 1u64, max_depth)?
+                }
+            }
+            b.end_vector()?
+        },
+        .Map(entries) => {
+            b.start_map()
+            for i in 0u64..entries.len() {
+                if entries.get_view(i) is .Some(entry) {
+                    b.push_key(entry.key)?
+                    push_value_depth(mut b, entry.value, depth + 1u64, max_depth)?
+                }
+            }
+            b.end_map()?
+        },
+    }
+}
+
+/// Pushes a `FlexValue` onto `b` (usable inside vectors, maps, or as a root before `b.finish()`).
+pub fn Builder.push_value(mut b: Builder, val: FlexValue) fails { FlexError } {
+    push_value_depth(mut b, val, 0u64, MAX_DEPTH)?
+}
+
+/// Serializes `val` into a canonical FlexBuffers binary payload using default `BuilderOptions`.
+pub fn from_value(val: FlexValue) -> Vec<u8> fails { FlexError } {
+    from_value_with_options(val, BuilderOptions.default())?
+}
+
+/// Serializes `val` into a canonical FlexBuffers binary payload using explicit `opts`.
+pub fn from_value_with_options(val: FlexValue, opts: BuilderOptions) -> Vec<u8> fails { FlexError } {
+    let b: Builder = Builder.new(opts)
+    push_value_depth(mut b, val, 0u64, MAX_DEPTH)?
+    b.finish()?
+}

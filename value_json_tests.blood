@@ -1,0 +1,129 @@
+/// Tests for the `FlexValue` AST (`value.blood`) and RFC 8259 JSON <-> FlexBuffers bridge (`json.blood`).
+namespace flexbuffers
+
+test "value: round-trip all FlexValue variants through from_value and to_value" {
+    let inner_entries: Vec<FlexEntry> = [
+        FlexEntry.new("blob", .Blob([0u8, 1u8, 255u8])),
+        FlexEntry.new("key_val", .Key("symbol_k")),
+        FlexEntry.new("neg", .Int(-1234567890123i64)),
+        FlexEntry.new("u64_max", .UInt(std.u64.MAX)),
+    ]
+    let items: Vec<FlexValue> = [
+        .Null,
+        .Bool(true),
+        .Bool(false),
+        .Int(-42i64),
+        .UInt(42u64),
+        .Float(3.141592653589793),
+        .String("hello world 🌍"),
+        .Map(move inner_entries),
+    ]
+    let root_entries: Vec<FlexEntry> = [
+        FlexEntry.new("empty_map", .Map([])),
+        FlexEntry.new("empty_vec", .Vector([])),
+        FlexEntry.new("items", .Vector(move items)),
+        FlexEntry.new("title", .String("FlexValue AST")),
+    ]
+    let original: FlexValue = .Map(move root_entries)
+
+    let encoded: Vec<u8> = from_value_with_options(original, BuilderOptions.share_all())?
+    validate_buffer(encoded.view_of())?
+    let decoded: FlexValue = to_value(get_root(encoded.view_of())?)?
+    assert decoded == original
+
+    // Verify value_to_json matches flexbuffer_to_json
+    assert value_to_json(decoded) == flexbuffer_to_json(encoded.view_of())?
+}
+
+test "json: RFC 8259 JSON -> FlexBuffers -> O(log N) lookup -> JSON round-trip" {
+    let src: str = "{\"z\":true,\"a\":-9223372036854775808,\"b\":18446744073709551615,\"c\":3.141592653589793,\"d\":null,\"e\":\"line1\\n\\\"quoted\\\"\\t日本語\",\"f\":[1,-2,3],\"g\":{\"nested\":[true,false,null,{},[]]}}"
+    let fb: Vec<u8> = json_to_flexbuffer(src)?
+    validate_buffer(fb.view_of())?
+
+    // Query directly in O(log N) without deserializing JSON!
+    let root: MapReader = get_root(fb.view_of())?.as_map()?
+    assert root.len() == 8u64
+    assert root.idx("a")?.as_i64()? == std.i64.MIN
+    assert root.idx("b")?.as_u64()? == std.u64.MAX
+    assert root.idx("c")?.as_f64()? == 3.141592653589793
+    assert root.idx("d")?.is_null()
+    assert root.idx("e")?.as_str()? == "line1\n\"quoted\"\t日本語"
+    assert root.idx("z")?.as_bool()?
+
+    // Array `[1, -2, 3]` promoted to fixed VectorInt3!
+    let f_vec: VectorReader = root.idx("f")?.as_vector()?
+    assert f_vec.flexbuffer_type() == .VectorInt3
+    assert f_vec.idx(0u64)?.as_i64()? == 1i64
+    assert f_vec.idx(1u64)?.as_i64()? == -2i64
+    assert f_vec.idx(2u64)?.as_i64()? == 3i64
+
+    // Round-trip back to JSON (keys sorted lexicographically by FlexBuffers Map)
+    let out_json: str = flexbuffer_to_json(fb.view_of())?
+    let expected: str = "{\"a\":-9223372036854775808,\"b\":18446744073709551615,\"c\":3.141592653589793,\"d\":null,\"e\":\"line1\\n\\\"quoted\\\"\\t日本語\",\"f\":[1,-2,3],\"g\":{\"nested\":[true,false,null,{},[]]},\"z\":true}"
+    assert out_json == expected
+
+    // Re-encoding sorted JSON yields semantically equal FlexBuffer, and a third pass is bit-for-bit identical
+    let fb2: Vec<u8> = json_to_flexbuffer(out_json)?
+    assert to_value(get_root(fb.view_of())?)? == to_value(get_root(fb2.view_of())?)?
+    let out_json2: str = flexbuffer_to_json(fb2.view_of())?
+    assert out_json2 == out_json
+    let fb3: Vec<u8> = json_to_flexbuffer(out_json2)?
+    assert std.bytes.eq(fb2.view_of(), fb3.view_of())
+}
+
+test "json: duplicate object keys (last-key-wins), embedded NUL in string value vs key rejection, and special floats" {
+    // Duplicate JSON keys: last value wins
+    let dup_json: str = "{\"k\":1,\"other\":2,\"k\":99}"
+    let fb: Vec<u8> = json_to_flexbuffer(dup_json)?
+    validate_buffer(fb.view_of())?
+    assert get_root(fb.view_of())?.as_map()?.idx("k")?.as_i64()? == 99i64
+    assert flexbuffer_to_json(fb.view_of())? == "{\"k\":99,\"other\":2}"
+
+    // Embedded \u0000 in JSON string value is preserved losslessly
+    let nul_val_json: str = "{\"s\":\"ab\\u0000cd\"}"
+    let fb_nv: Vec<u8> = json_to_flexbuffer(nul_val_json)?
+    validate_buffer(fb_nv.view_of())?
+    assert get_root(fb_nv.view_of())?.as_map()?.idx("s")?.as_str()? == "ab\0cd"
+    assert flexbuffer_to_json(fb_nv.view_of())? == "{\"s\":\"ab\\u0000cd\"}"
+
+    // Embedded \u0000 in JSON object key must fail KeyContainsNull
+    let nul_key_json: str = "{\"a\\u0000b\":1}"
+    let r_nk: Result<Vec<u8>, FlexError> = try json_to_flexbuffer(nul_key_json)
+    assert r_nk == .Err(.KeyContainsNull { at: 1u64 })
+
+    // Invalid JSON fails cleanly
+    let r_bad: Result<Vec<u8>, FlexError> = try json_to_flexbuffer("{not valid json")
+    assert r_bad.is_err()
+
+    // Non-finite floats in FlexBuffers serialize to JSON `null` per RFC 8259
+    let b: Builder = Builder.default()
+    b.vector { mut v =>
+        v.push_f64(std.f64.from_bits(0x7ff8_0000_0000_0000u64)) // NaN
+        v.push_f64(std.f64.from_bits(0x7ff0_0000_0000_0000u64)) // +Inf
+        v.push_f64(std.f64.from_bits(0xfff0_0000_0000_0000u64)) // -Inf
+        v.push_f64(2.5)
+    }?
+    let fb_f: Vec<u8> = b.finish()?
+    assert flexbuffer_to_json(fb_f.view_of())? == "[null,null,null,2.5]"
+
+    // Streaming into an existing std.json.Writer via write_reader_json
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("embedded")
+    write_reader_json(get_root(fb.view_of())?, mut w)?
+    w.end_object()
+    assert w.finish() == "{\"embedded\":{\"k\":99,\"other\":2}}"
+}
+
+test "json: rejects nesting deeper than MAX_DEPTH (64)" {
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..70u64 {
+        deep.push_byte('[')
+    }
+    deep.push_byte('1')
+    for _ in 0u64..70u64 {
+        deep.push_byte(']')
+    }
+    let res: Result<Vec<u8>, FlexError> = try json_bytes_to_flexbuffer(deep.view_of())
+    assert res == .Err(.MaxDepthExceeded { max_depth: MAX_DEPTH })
+}

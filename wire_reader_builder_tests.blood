@@ -1,0 +1,876 @@
+/// Comprehensive wire-format, reader, builder, deduplication, security, and
+/// `@budget(max_heap_allocs: 0)` tests for `flexbuffers`.
+namespace flexbuffers
+
+// ---------------------------------------------------------------------------
+// 1. BitWidth, FlexBufferType & packed type byte invariants
+// ---------------------------------------------------------------------------
+
+test "types: BitWidth boundaries and conversions" {
+    assert BitWidth.W8.to_u8() == 0u8
+    assert BitWidth.W16.to_u8() == 1u8
+    assert BitWidth.W32.to_u8() == 2u8
+    assert BitWidth.W64.to_u8() == 3u8
+    assert BitWidth.from_u8(0u8) == .Some(.W8)
+    assert BitWidth.from_u8(3u8) == .Some(.W64)
+    assert BitWidth.from_u8(4u8).is_none()
+
+    assert BitWidth.W8.n_bytes() == 1u64
+    assert BitWidth.W16.n_bytes() == 2u64
+    assert BitWidth.W32.n_bytes() == 4u64
+    assert BitWidth.W64.n_bytes() == 8u64
+    assert BitWidth.from_nbytes(1u64) == .Some(.W8)
+    assert BitWidth.from_nbytes(2u64) == .Some(.W16)
+    assert BitWidth.from_nbytes(4u64) == .Some(.W32)
+    assert BitWidth.from_nbytes(8u64) == .Some(.W64)
+    assert BitWidth.from_nbytes(0u64).is_none()
+    assert BitWidth.from_nbytes(3u64).is_none()
+    assert BitWidth.from_nbytes(16u64).is_none()
+
+    // Unsigned boundaries
+    assert BitWidth.for_u64(0u64) == .W8
+    assert BitWidth.for_u64(255u64) == .W8
+    assert BitWidth.for_u64(256u64) == .W16
+    assert BitWidth.for_u64(65535u64) == .W16
+    assert BitWidth.for_u64(65536u64) == .W32
+    assert BitWidth.for_u64(4294967295u64) == .W32
+    assert BitWidth.for_u64(4294967296u64) == .W64
+    assert BitWidth.for_u64(std.u64.MAX) == .W64
+
+    // Signed boundaries
+    assert BitWidth.for_i64(0i64) == .W8
+    assert BitWidth.for_i64(-128i64) == .W8
+    assert BitWidth.for_i64(127i64) == .W8
+    assert BitWidth.for_i64(-129i64) == .W16
+    assert BitWidth.for_i64(128i64) == .W16
+    assert BitWidth.for_i64(-32768i64) == .W16
+    assert BitWidth.for_i64(32767i64) == .W16
+    assert BitWidth.for_i64(-32769i64) == .W32
+    assert BitWidth.for_i64(32768i64) == .W32
+    assert BitWidth.for_i64(-2147483648i64) == .W32
+    assert BitWidth.for_i64(2147483647i64) == .W32
+    assert BitWidth.for_i64(-2147483649i64) == .W64
+    assert BitWidth.for_i64(2147483648i64) == .W64
+    assert BitWidth.for_i64(std.i64.MIN) == .W64
+    assert BitWidth.for_i64(std.i64.MAX) == .W64
+
+    // Float width selection
+    assert BitWidth.for_f64(0.0) == .W32
+    assert BitWidth.for_f64(-0.0) == .W32
+    assert BitWidth.for_f64(1.5) == .W32
+    assert BitWidth.for_f64(0.1) == .W64
+    assert BitWidth.for_f64(3.141592653589793) == .W64
+    let nan_val: f64 = std.f64.from_bits(0x7ff8_0000_0000_0001u64)
+    assert BitWidth.for_f64(nan_val) == .W64
+}
+
+test "types: all 28 official FlexBufferType codes round-trip pack/unpack" {
+    let valid_codes: [u8; 28] = [
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8,
+        10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8,
+        20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 36u8,
+    ]
+    let widths: [BitWidth; 4] = [.W8, .W16, .W32, .W64]
+    for i in 0u64..28u64 {
+        let code: u8 = valid_codes[i]
+        let ft: FlexBufferType = match FlexBufferType.from_u8(code) {
+            .Some(t) => t,
+            .None => { assert false; .Null },
+        }
+        assert ft.to_u8() == code
+        for j in 0u64..4u64 {
+            let w: BitWidth = widths[j]
+            let packed: u8 = pack_type(ft, w)
+            let (ft2, w2) = unpack_type(packed)?
+            assert ft2 == ft
+            assert w2 == w
+        }
+    }
+    // Gaps 27..=35 and 37..=63 must be rejected
+    for bad in 27u8..36u8 {
+        assert FlexBufferType.from_u8(bad).is_none()
+        let res: Result<(FlexBufferType, BitWidth), FlexError> = try unpack_type(bad << 2u8)
+        assert res.is_err()
+    }
+    for bad in 37u8..64u8 {
+        assert FlexBufferType.from_u8(bad).is_none()
+    }
+    // Key predicate checks
+    assert FlexBufferType.Null.is_inline()
+    assert FlexBufferType.Bool.is_inline()
+    assert FlexBufferType.Int.is_inline()
+    assert FlexBufferType.UInt.is_inline()
+    assert FlexBufferType.Float.is_inline()
+    assert FlexBufferType.String.is_reference()
+    assert FlexBufferType.Map.is_vector()
+    assert FlexBufferType.VectorBool.is_vector()
+    assert FlexBufferType.VectorInt3.is_fixed_length_vector()
+    assert !FlexBufferType.VectorInt3.has_length_slot()
+    assert FlexBufferType.VectorInt.has_length_slot()
+    assert FlexBufferType.String.has_length_slot()
+    assert FlexBufferType.Blob.has_length_slot()
+    assert !FlexBufferType.Key.has_length_slot()
+    assert FlexBufferType.IndirectInt.to_direct() == .Some(.Int)
+    assert FlexBufferType.IndirectUInt.to_direct() == .Some(.UInt)
+    assert FlexBufferType.IndirectFloat.to_direct() == .Some(.Float)
+    assert FlexBufferType.VectorStringDeprecated.typed_vector_type() == .Some(.Key)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact canonical wire-byte compatibility with google/flatbuffers
+// ---------------------------------------------------------------------------
+
+test "wire: exact canonical bytes for singletons (Null, Bool, Int, UInt, Float, String, Blob)" {
+    let b: Builder = Builder.default()
+
+    // Null -> [0x00, 0x00, 0x01]
+    b.build_singleton_null()?
+    assert std.bytes.eq(b.view(), [0x00u8, 0x00u8, 0x01u8])
+    let r_null: Reader = get_root(b.view())?
+    assert r_null.is_null()
+    r_null.as_null()?
+
+    // Bool(true) -> [0x01, 0x68, 0x01]; Bool(false) -> [0x00, 0x68, 0x01]
+    b.build_singleton_bool(true)?
+    assert std.bytes.eq(b.view(), [0x01u8, 0x68u8, 0x01u8])
+    assert get_root(b.view())?.as_bool()?
+
+    b.build_singleton_bool(false)?
+    assert std.bytes.eq(b.view(), [0x00u8, 0x68u8, 0x01u8])
+    assert !get_root(b.view())?.as_bool()?
+
+    // Int(-1) -> [0xFF, 0x04, 0x01]
+    b.build_singleton_i64(-1i64)?
+    assert std.bytes.eq(b.view(), [0xFFu8, 0x04u8, 0x01u8])
+    assert get_root(b.view())?.as_i64()? == -1i64
+
+    // Int(1000) -> [0xE8, 0x03, 0x05, 0x02]
+    b.build_singleton_i64(1000i64)?
+    assert std.bytes.eq(b.view(), [0xE8u8, 0x03u8, 0x05u8, 0x02u8])
+    assert get_root(b.view())?.as_i64()? == 1000i64
+    assert get_root(b.view())?.as_u64()? == 1000u64
+
+    // Int(i64.MIN)
+    b.build_singleton_i64(std.i64.MIN)?
+    assert b.view().len() == 10u64
+    assert b.view()[8] == pack_type(.Int, .W64)
+    assert b.view()[9] == 8u8
+    assert get_root(b.view())?.as_i64()? == std.i64.MIN
+
+    // UInt(u64.MAX) -> 8x 0xFF + 0x0B + 0x08
+    b.build_singleton_u64(std.u64.MAX)?
+    assert std.bytes.eq(
+        b.view(),
+        [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Bu8, 0x08u8],
+    )
+    assert get_root(b.view())?.as_u64()? == std.u64.MAX
+    // u64.MAX overflows i64 in as_i64
+    let ov: Result<i64, FlexError> = try get_root(b.view())?.as_i64()
+    assert ov == .Err(.Overflow)
+
+    // Float(3.5) -> f32 LE [0x00, 0x00, 0x60, 0x40, 0x0E, 0x04]
+    b.build_singleton_f64(3.5)?
+    assert std.bytes.eq(b.view(), [0x00u8, 0x00u8, 0x60u8, 0x40u8, 0x0Eu8, 0x04u8])
+    assert get_root(b.view())?.bitwidth() == .W32
+    assert get_root(b.view())?.as_f64()? == 3.5
+
+    // Float(-0.0) preserves negative sign bit in W32
+    b.build_singleton_f64(-0.0)?
+    assert get_root(b.view())?.bitwidth() == .W32
+    assert get_root(b.view())?.as_f64()?.to_bits() == (-0.0f64).to_bits()
+
+    // Float(3.141592653589793) -> W64 (10 bytes)
+    b.build_singleton_f64(3.141592653589793)?
+    assert b.view().len() == 10u64
+    assert get_root(b.view())?.bitwidth() == .W64
+    assert get_root(b.view())?.as_f64()? == 3.141592653589793
+
+    // String("hello") -> [0x05, 'h', 'e', 'l', 'l', 'o', 0x00, 0x06, 0x14, 0x01]
+    b.build_singleton_str("hello")?
+    assert std.bytes.eq(b.view(), [5u8, 'h', 'e', 'l', 'l', 'o', 0u8, 6u8, 0x14u8, 1u8])
+    assert std.bytes.eq(get_root(b.view())?.as_str_slice()?, b"hello")
+    assert get_root(b.view())?.as_str()? == "hello"
+
+    // String with embedded NUL byte and multi-byte UTF-8
+    b.build_singleton_str("a\0café🚀")?
+    validate_buffer(b.view())?
+    assert get_root(b.view())?.get_str()? == "a\0café🚀"
+
+    // Empty Blob -> [0x00, 0x00, 0x64, 0x01]
+    b.build_singleton_blob(b"")?
+    assert std.bytes.eq(b.view(), [0x00u8, 0x00u8, 0x64u8, 0x01u8])
+    assert get_root(b.view())?.as_blob_slice()?.len() == 0u64
+
+    // Non-empty Blob
+    b.build_singleton_blob([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])?
+    assert std.bytes.eq(get_root(b.view())?.as_blob_slice()?, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+}
+
+test "wire: exact canonical bytes for empty vector, fixed VectorInt3, empty map, and small map" {
+    let b: Builder = Builder.default()
+
+    // Empty vector [] -> [0x00, 0x00, 0x28, 0x01]
+    b.start_vector()
+    b.end_vector()?
+    assert std.bytes.eq(b.view(), [0x00u8, 0x00u8, 0x28u8, 0x01u8])
+    validate_buffer(b.view())?
+    assert get_root(b.view())?.as_vector()?.is_empty()
+
+    // Fixed-length VectorInt3 [1, 2, 3] -> [1, 2, 3, 3, 0x4C, 1]
+    b.start_vector()
+    b.push_i64(1i64)
+    b.push_i64(2i64)
+    b.push_i64(3i64)
+    b.end_vector()?
+    assert std.bytes.eq(b.view(), [1u8, 2u8, 3u8, 3u8, 0x4Cu8, 1u8])
+    validate_buffer(b.view())?
+    let v3: VectorReader = get_root(b.view())?.as_vector()?
+    assert v3.flexbuffer_type() == .VectorInt3
+    assert v3.len() == 3u64
+    assert v3.idx(0u64)?.as_i64()? == 1i64
+    assert v3.idx(1u64)?.as_i64()? == 2i64
+    assert v3.idx(2u64)?.as_i64()? == 3i64
+
+    // Empty map {} -> [0, 0, 1, 0, 0, 0x24, 1]
+    b.start_map()
+    b.end_map()?
+    assert std.bytes.eq(b.view(), [0u8, 0u8, 1u8, 0u8, 0u8, 0x24u8, 1u8])
+    validate_buffer(b.view())?
+    assert get_root(b.view())?.as_map()?.is_empty()
+
+    // Map {"a": 1, "b": true} -> exact 17-byte canonical wire layout
+    b.start_map()
+    b.map_i64("a", 1i64)?
+    b.map_bool("b", true)?
+    b.end_map()?
+    assert std.bytes.eq(
+        b.view(),
+        ['a', 0u8, 'b', 0u8, 2u8, 5u8, 4u8, 2u8, 1u8, 2u8, 1u8, 1u8, 0x04u8, 0x68u8, 4u8, 0x24u8, 1u8],
+    )
+    validate_buffer(b.view())?
+    let m: MapReader = get_root(b.view())?.as_map()?
+    assert m.len() == 2u64
+    assert m.idx("a")?.as_i64()? == 1i64
+    assert m.idx("b")?.as_bool()?
+}
+
+// ---------------------------------------------------------------------------
+// 3. Canonical Google `flexbuffers_test` composite vector & all typed vectors
+// ---------------------------------------------------------------------------
+
+test "upstream: canonical google/flatbuffers flexbuffers_test composite document" {
+    let b: Builder = Builder.default()
+    b.map { mut m =>
+        // Push keys out of alphabetical order to verify automatic sorting
+        m.map_vector("vec") { mut v =>
+            v.push_i64(-100i64)
+            v.push_str("Fred")
+            v.push_f64(4.0)
+            v.push_bool(false)
+        }?
+        m.map_i64("foo", 100i64)?
+        m.map_i64_slice("bar", [1i64, 2i64, 3i64])?
+        m.map_u64_slice("bar3", [1u64, 2u64, 3u64])?
+        m.map_bool_slice("bools", [true, false, true, false])?
+        m.map_bool("bool", true)?
+        m.map_map("my_map") { mut sub =>
+            sub.map_str("greeting", "hello")?
+            sub.map_f64("pi", 3.141592653589793)?
+        }?
+        m.map_null("nothing")?
+        m.map_blob("raw", [10u8, 20u8, 30u8])?
+    }?
+    let buf: Vec<u8> = b.finish()?
+    validate_buffer(buf.view_of())?
+
+    let root: MapReader = get_root(buf.view_of())?.as_map()?
+    assert root.len() == 9u64
+
+    // Keys must be sorted lexicographically: bar, bar3, bool, bools, foo, my_map, nothing, raw, vec
+    assert root.key_str_at(0u64)? == "bar"
+    assert root.key_str_at(1u64)? == "bar3"
+    assert root.key_str_at(2u64)? == "bool"
+    assert root.key_str_at(3u64)? == "bools"
+    assert root.key_str_at(4u64)? == "foo"
+    assert root.key_str_at(5u64)? == "my_map"
+    assert root.key_str_at(6u64)? == "nothing"
+    assert root.key_str_at(7u64)? == "raw"
+    assert root.key_str_at(8u64)? == "vec"
+
+    // Random-access O(log N) binary search lookups
+    assert root.idx("foo")?.as_i64()? == 100i64
+    assert root.idx("bool")?.as_bool()?
+    assert root.idx("nothing")?.is_null()
+    assert std.bytes.eq(root.idx("raw")?.as_blob_slice()?, [10u8, 20u8, 30u8])
+
+    let vec_r: VectorReader = root.idx("vec")?.as_vector()?
+    assert vec_r.flexbuffer_type() == .Vector
+    assert vec_r.len() == 4u64
+    assert vec_r.idx(0u64)?.as_i64()? == -100i64
+    assert vec_r.idx(1u64)?.as_str()? == "Fred"
+    assert vec_r.idx(2u64)?.as_f64()? == 4.0
+    assert !vec_r.idx(3u64)?.as_bool()?
+
+    let bar_r: VectorReader = root.idx("bar")?.as_vector()?
+    assert bar_r.flexbuffer_type() == .VectorInt3
+    assert bar_r.len() == 3u64
+    assert bar_r.idx(2u64)?.as_i64()? == 3i64
+
+    let bar3_r: VectorReader = root.idx("bar3")?.as_vector()?
+    assert bar3_r.flexbuffer_type() == .VectorUInt3
+    assert bar3_r.idx(1u64)?.as_u64()? == 2u64
+
+    let bools_r: VectorReader = root.idx("bools")?.as_vector()?
+    assert bools_r.flexbuffer_type() == .VectorBool
+    assert bools_r.len() == 4u64
+    assert bools_r.idx(0u64)?.as_bool()?
+    assert !bools_r.idx(1u64)?.as_bool()?
+    assert bools_r.idx(2u64)?.as_bool()?
+    assert !bools_r.idx(3u64)?.as_bool()?
+
+    let sub_r: MapReader = root.idx("my_map")?.as_map()?
+    assert sub_r.idx("greeting")?.as_str()? == "hello"
+    assert sub_r.idx("pi")?.as_f64()? == 3.141592653589793
+
+    // Missing keys fail cleanly with KeyNotFound
+    assert root.get("missing")?.is_none()
+    let miss: Result<Reader, FlexError> = try root.idx("zzz")
+    assert miss.err() == .Some(.KeyNotFound)
+}
+
+test "vectors: all typed vectors, fixed-length 2/3/4 vectors, >255 VectorBool, and legacy VectorStringDeprecated" {
+    let b: Builder = Builder.default()
+
+    // Fixed Int2/3/4, UInt2/3/4, Float2/3/4 + variable VectorInt/UInt/Float/Key
+    b.map { mut m =>
+        m.map_i64_slice("i1", [-5i64])?
+        m.map_i64_slice("i2", [-1i64, 2i64])?
+        m.map_i64_slice("i3", [-1i64, 2i64, -300i64])?
+        m.map_i64_slice("i4", [1i64, 2i64, 3i64, 100000i64])?
+        m.map_i64_slice("i5", [1i64, 2i64, 3i64, 4i64, 5i64])?
+
+        m.map_u64_slice("u1", [9u64])?
+        m.map_u64_slice("u2", [10u64, 20u64])?
+        m.map_u64_slice("u3", [10u64, 20u64, 300u64])?
+        m.map_u64_slice("u4", [1u64, 2u64, 3u64, 4u64])?
+        m.map_u64_slice("u5", [1u64, 2u64, 3u64, 4u64, 5u64])?
+
+        m.map_f64_slice("f1", [1.25])?
+        m.map_f64_slice("f2", [1.5, 2.5])?
+        m.map_f64_slice("f3", [1.5, 2.5, 3.5])?
+        m.map_f64_slice("f4", [1.5, 2.5, 3.5, 0.1])?
+        m.map_f64_slice("f5", [1.0, 2.0, 3.0, 4.0, 5.0])?
+
+        // VectorKey via start_vector + push_key
+        m.map_vector("keys") { mut vk =>
+            vk.push_key("alpha")?
+            vk.push_key("beta")?
+            vk.push_key("gamma")?
+        }?
+
+        // >255 element VectorBool forcing W16 element width
+        let many_bools: Vec<bool> = Vec.with_capacity<bool>(300u64)
+        for i in 0u64..300u64 {
+            many_bools.push((i & 1u64) == 0u64)
+        }
+        m.map_bool_slice("many_bools", many_bools.view_of())?
+    }?
+    let buf: Vec<u8> = b.finish()?
+    validate_buffer(buf.view_of())?
+
+    let m: MapReader = get_root(buf.view_of())?.as_map()?
+    assert m.idx("i1")?.flexbuffer_type() == .VectorInt
+    assert m.idx("i2")?.flexbuffer_type() == .VectorInt2
+    assert m.idx("i3")?.flexbuffer_type() == .VectorInt3
+    assert m.idx("i4")?.flexbuffer_type() == .VectorInt4
+    assert m.idx("i5")?.flexbuffer_type() == .VectorInt
+    assert m.idx("i4")?.as_vector()?.idx(3u64)?.as_i64()? == 100000i64
+
+    assert m.idx("u1")?.flexbuffer_type() == .VectorUInt
+    assert m.idx("u2")?.flexbuffer_type() == .VectorUInt2
+    assert m.idx("u3")?.flexbuffer_type() == .VectorUInt3
+    assert m.idx("u4")?.flexbuffer_type() == .VectorUInt4
+    assert m.idx("u5")?.flexbuffer_type() == .VectorUInt
+
+    assert m.idx("f1")?.flexbuffer_type() == .VectorFloat
+    assert m.idx("f2")?.flexbuffer_type() == .VectorFloat2
+    assert m.idx("f3")?.flexbuffer_type() == .VectorFloat3
+    assert m.idx("f4")?.flexbuffer_type() == .VectorFloat4
+    assert m.idx("f4")?.bitwidth() == .W64
+    assert m.idx("f4")?.as_vector()?.idx(3u64)?.as_f64()? == 0.1
+    assert m.idx("f5")?.flexbuffer_type() == .VectorFloat
+
+    let vk: VectorReader = m.idx("keys")?.as_vector()?
+    assert vk.flexbuffer_type() == .VectorKey
+    assert vk.len() == 3u64
+    assert std.bytes.eq(vk.idx(0u64)?.as_key_slice()?, b"alpha")
+    assert std.bytes.eq(vk.idx(2u64)?.as_key_slice()?, b"gamma")
+
+    let mb: VectorReader = m.idx("many_bools")?.as_vector()?
+    assert mb.flexbuffer_type() == .VectorBool
+    assert mb.bitwidth() == .W16
+    assert mb.len() == 300u64
+    assert mb.idx(0u64)?.as_bool()?
+    assert !mb.idx(1u64)?.as_bool()?
+    assert mb.idx(298u64)?.as_bool()?
+    assert !mb.idx(299u64)?.as_bool()?
+
+    // Hand-crafted legacy VectorStringDeprecated (type code 15, packed 0x3C)
+    // [len=2, 'h','i', 0, len=2, 'o','k', 0, vlen=2, off0=8, off1=5, root_off=2, 0x3C, 1]
+    let legacy_vs: [u8; 14] = [
+        2u8, 'h', 'i', 0u8,
+        2u8, 'o', 'k', 0u8,
+        2u8, 8u8, 5u8,
+        2u8, 0x3Cu8, 1u8,
+    ]
+    validate_buffer(legacy_vs)?
+    let vs: VectorReader = get_root(legacy_vs)?.as_vector()?
+    assert vs.flexbuffer_type() == .VectorStringDeprecated
+    assert vs.len() == 2u64
+    assert vs.idx(0u64)?.as_str()? == "hi"
+    assert vs.idx(1u64)?.as_str()? == "ok"
+    assert flexbuffer_to_json(legacy_vs)? == "[\"hi\",\"ok\"]"
+}
+
+test "indirect: IndirectInt, IndirectUInt, IndirectFloat shrink sibling vector widths" {
+    let b: Builder = Builder.default()
+    b.vector { mut v =>
+        v.push_indirect_i64(-9_000_000_000_000i64)
+        v.push_indirect_u64(std.u64.MAX)
+        v.push_indirect_f64(3.141592653589793)?
+        v.push_i64(1i64)
+        v.push_i64(2i64)
+        v.push_i64(3i64)
+    }?
+    let buf: Vec<u8> = b.finish()?
+    validate_buffer(buf.view_of())?
+
+    let v: VectorReader = get_root(buf.view_of())?.as_vector()?
+    // Vector stays W8 despite holding 64-bit indirect scalars!
+    assert v.bitwidth() == .W8
+    assert v.len() == 6u64
+
+    let r0: Reader = v.idx(0u64)?
+    assert r0.was_indirect()
+    assert r0.flexbuffer_type() == .Int
+    assert r0.as_i64()? == -9_000_000_000_000i64
+
+    let r1: Reader = v.idx(1u64)?
+    assert r1.was_indirect()
+    assert r1.flexbuffer_type() == .UInt
+    assert r1.as_u64()? == std.u64.MAX
+
+    let r2: Reader = v.idx(2u64)?
+    assert r2.was_indirect()
+    assert r2.flexbuffer_type() == .Float
+    assert r2.as_f64()? == 3.141592653589793
+
+    assert !v.idx(3u64)?.was_indirect()
+    assert v.idx(3u64)?.as_i64()? == 1i64
+}
+
+// ---------------------------------------------------------------------------
+// 4. Deduplication: share_keys, share_strings, share_key_vectors
+// ---------------------------------------------------------------------------
+
+priv fn build_repeated_records(opts: BuilderOptions) -> Vec<u8> fails { FlexError } {
+    let b: Builder = Builder.new(opts)
+    b.vector { mut arr =>
+        for i in 0u64..16u64 {
+            arr.map { mut row =>
+                row.map_str("department_name", "Distributed Systems Engineering")?
+                row.map_str("status_message", "healthy_and_operational")?
+                row.map_u64("record_identifier", i)?
+                row.map_bool("active_flag", (i & 1u64) == 0u64)?
+            }?
+        }
+    }?
+    b.finish()?
+}
+
+test "builder: share_keys, share_strings, and share_key_vectors shrink buffers monotonically" {
+    let buf_none: Vec<u8> = build_repeated_records(BuilderOptions.share_none())?
+    let buf_keys: Vec<u8> = build_repeated_records(BuilderOptions.default())?
+    let buf_ks: Vec<u8> = build_repeated_records(BuilderOptions.share_keys_and_strings())?
+    let buf_all: Vec<u8> = build_repeated_records(BuilderOptions.share_all())?
+
+    assert buf_keys.len() < buf_none.len()
+    assert buf_ks.len() < buf_keys.len()
+    assert buf_all.len() < buf_ks.len()
+
+    // Also verify share_key_vectors works cleanly even when share_keys is false
+    let buf_kv_only: Vec<u8> = build_repeated_records(
+        BuilderOptions { share_keys: false, share_strings: false, share_key_vectors: true },
+    )?
+    // And on wide integer-valued maps, share_key_vectors alone shrinks even without share_keys
+    let b_no_kv: Builder = Builder.new(BuilderOptions.share_none())
+    let b_with_kv: Builder = Builder.new(BuilderOptions { share_keys: false, share_strings: false, share_key_vectors: true })
+    b_no_kv.vector { mut arr =>
+        for i in 0u64..8u64 {
+            arr.map { mut row =>
+                row.map_i64("k0", i.to_i64())?
+                row.map_i64("k1", i.to_i64())?
+                row.map_i64("k2", i.to_i64())?
+                row.map_i64("k3", i.to_i64())?
+                row.map_i64("k4", i.to_i64())?
+                row.map_i64("k5", i.to_i64())?
+                row.map_i64("k6", i.to_i64())?
+                row.map_i64("k7", i.to_i64())?
+            }?
+        }
+    }?
+    b_with_kv.vector { mut arr =>
+        for i in 0u64..8u64 {
+            arr.map { mut row =>
+                row.map_i64("k0", i.to_i64())?
+                row.map_i64("k1", i.to_i64())?
+                row.map_i64("k2", i.to_i64())?
+                row.map_i64("k3", i.to_i64())?
+                row.map_i64("k4", i.to_i64())?
+                row.map_i64("k5", i.to_i64())?
+                row.map_i64("k6", i.to_i64())?
+                row.map_i64("k7", i.to_i64())?
+            }?
+        }
+    }?
+    let wide_no_kv: Vec<u8> = b_no_kv.finish()?
+    let wide_with_kv: Vec<u8> = b_with_kv.finish()?
+    validate_buffer(wide_with_kv.view_of())?
+    assert wide_with_kv.len() < wide_no_kv.len()
+    assert flexbuffer_to_json(wide_with_kv.view_of())? == flexbuffer_to_json(wide_no_kv.view_of())?
+
+    // Every variant must validate and decode to identical JSON and values
+    let json_ref: str = flexbuffer_to_json(buf_none.view_of())?
+    validate_buffer(buf_none.view_of())?
+    validate_buffer(buf_keys.view_of())?
+    validate_buffer(buf_ks.view_of())?
+    validate_buffer(buf_all.view_of())?
+    validate_buffer(buf_kv_only.view_of())?
+
+    assert flexbuffer_to_json(buf_keys.view_of())? == json_ref
+    assert flexbuffer_to_json(buf_ks.view_of())? == json_ref
+    assert flexbuffer_to_json(buf_all.view_of())? == json_ref
+    assert flexbuffer_to_json(buf_kv_only.view_of())? == json_ref
+
+    // Spot-check random access on fully deduplicated buffer
+    let arr: VectorReader = get_root(buf_all.view_of())?.as_vector()?
+    assert arr.len() == 16u64
+    let row15: MapReader = arr.idx(15u64)?.as_map()?
+    assert row15.idx("record_identifier")?.as_u64()? == 15u64
+    assert row15.idx("department_name")?.as_str()? == "Distributed Systems Engineering"
+    assert !row15.idx("active_flag")?.as_bool()?
+}
+
+// ---------------------------------------------------------------------------
+// 5. @budget(max_heap_allocs: 0) proofs for Reader + MapReader O(log N) + validate_buffer
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scalar_and_map_lookup(buf: [u8]) -> bool fails { FlexError } {
+    let root: Reader = get_root(buf)?
+    let m: MapReader = root.as_map()?
+    if m.len() != 10u64 { return false }
+
+    // O(log N) binary-search lookups + scalar & zero-copy slice reads — 0 heap allocs
+    let id: i64 = m.idx("id")?.as_i64()?
+    let score: f64 = m.idx("score")?.as_f64()?
+    let f32_val: f64 = m.idx("ratio")?.as_f64()?
+    let active: bool = m.idx("active")?.as_bool()?
+    let big_u: u64 = m.idx("big_u64")?.as_u64()?
+    let ind_i: i64 = m.idx("indirect_i64")?.as_i64()?
+    m.idx("nothing")?.as_null()?
+    let name: [u8] = m.idx("name")?.as_str_slice()?
+    let raw: [u8] = m.idx("payload")?.as_blob_slice()?
+
+    let coords: VectorReader = m.idx("coords")?.as_vector()?
+    let cx: f64 = coords.idx(0u64)?.as_f64()?
+    let cy: f64 = coords.idx(1u64)?.as_f64()?
+    let cz: f64 = coords.idx(2u64)?.as_f64()?
+
+    let missing: Option<Reader> = m.get("nonexistent_key")?
+
+    id == -42i64
+        && score == 99.125
+        && f32_val == 0.5
+        && active
+        && big_u == 18446744073709551615u64
+        && ind_i == -9000000000000i64
+        && std.bytes.eq(name, b"blood-flexbuffers")
+        && std.bytes.eq(raw, [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8])
+        && cx == 1.0 && cy == 2.0 && cz == 3.0
+        && missing.is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate(buf: [u8]) -> bool fails { FlexError } {
+    validate_buffer(buf)?
+    true
+}
+
+test "budget: zero heap allocations for get_root, MapReader O(log N) lookup, scalar/slice reads, and validate_buffer" {
+    let b: Builder = Builder.new(BuilderOptions.share_all())
+    b.map { mut m =>
+        m.map_i64("id", -42i64)?
+        m.map_f64("score", 99.125)?
+        m.map_f32("ratio", 0.5f32)?
+        m.map_bool("active", true)?
+        m.map_u64("big_u64", std.u64.MAX)?
+        m.map_indirect_i64("indirect_i64", -9_000_000_000_000i64)?
+        m.map_null("nothing")?
+        m.map_str("name", "blood-flexbuffers")?
+        m.map_blob("payload", [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8])?
+        m.map_f64_slice("coords", [1.0, 2.0, 3.0])?
+    }?
+    let buf: Vec<u8> = b.finish()?
+
+    assert zero_alloc_scalar_and_map_lookup(buf.view_of())?
+    assert zero_alloc_validate(buf.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// 6. Malformed, truncated, misaligned, cyclic, and DAG-bomb security tests
+// ---------------------------------------------------------------------------
+
+test "security: truncated, invalid trailer, misaligned, and OOB buffers fail cleanly" {
+    // Empty, 1-byte, 2-byte buffers
+    let r0: Result<Reader, FlexError> = try get_root(b"")
+    assert r0.err() == .Some(.OutOfBounds { at: 0u64 })
+    let r1: Result<Reader, FlexError> = try get_root([0u8])
+    assert r1.err() == .Some(.OutOfBounds { at: 1u64 })
+    let r2: Result<Reader, FlexError> = try get_root([0u8, 0u8])
+    assert r2.err() == .Some(.OutOfBounds { at: 2u64 })
+
+    // Invalid root byte width (0, 3, 5, 16)
+    let bad_rw: Result<Reader, FlexError> = try get_root([0u8, 0u8, 3u8])
+    assert bad_rw.err() == .Some(.InvalidRootWidth { width: 3u8 })
+
+    // Invalid packed type (tag 27 << 2 = 108)
+    let bad_pt: Result<Reader, FlexError> = try get_root([0u8, 108u8, 1u8])
+    assert bad_pt.err() == .Some(.InvalidPackedType { byte: 108u8 })
+
+    // Misaligned root address (root_width = 4, len = 7 -> root_addr = 1, not multiple of 4)
+    let misalign: Result<Reader, FlexError> = try get_root([0u8, 0u8, 0u8, 0u8, 0u8, 0x06u8, 4u8])
+    assert misalign.err() == .Some(.AlignmentError { offset: 1u64, align: 4u64 })
+
+    // Backward offset > address (String offset 10 at addr 0)
+    let bad_off: Result<Reader, FlexError> = try get_root([10u8, pack_type(.String, .W8), 1u8])
+    assert bad_off.err() == .Some(.OutOfBounds { at: 0u64 })
+
+    // Inline width > parent width (Int | W64 in W8 root)
+    let wide_inline: Result<Reader, FlexError> = try get_root([0u8, pack_type(.Int, .W64), 1u8])
+    assert wide_inline.err() == .Some(.OutOfBounds { at: 0u64 })
+
+    // Float with invalid W8 / W16 width
+    let bad_f8: Result<(), FlexError> = try validate_buffer([0u8, pack_type(.Float, .W8), 1u8])
+    assert bad_f8 == .Err(.InvalidFloatWidth { width: .W8 })
+
+    // String missing NUL terminator: [len=3, 'a', 'b', 'c', 'X', off=4, String|W8, 1]
+    let no_nul_str: [u8; 8] = [3u8, 'a', 'b', 'c', 'X', 4u8, pack_type(.String, .W8), 1u8]
+    let r_nn: Result<[u8], FlexError> = try get_root(no_nul_str)?.as_str_slice()
+    assert r_nn == .Err(.MissingNullTerminator { at: 4u64 })
+
+    // String with invalid UTF-8 bytes: [len=2, 0xFF, 0xFE, 0x00, off=3, String|W8, 1]
+    let bad_utf8: [u8; 7] = [2u8, 0xFFu8, 0xFEu8, 0x00u8, 3u8, pack_type(.String, .W8), 1u8]
+    let r_u8: Result<[u8], FlexError> = try get_root(bad_utf8)?.as_str_slice()
+    assert r_u8 == .Err(.InvalidUtf8 { at: 1u64 })
+}
+
+test "security: map corruption (unsorted keys, duplicate keys, length mismatch, bad keys width)" {
+    // Unsorted map keys ["b", "a"] hand-crafted
+    // 0:'b', 1:0, 2:'a', 3:0, 4:klen=2, 5:k0_off=5(->0:'b'), 6:k1_off=4(->2:'a'),
+    // 7:keys_off=2(->5), 8:keys_w=1, 9:mlen=2, 10:v0=1, 11:v1=2, 12:t0=Int|W8, 13:t1=Int|W8,
+    // 14:root_off=4(->10), 15:Map|W8, 16:1
+    let unsorted_map: [u8; 17] = [
+        'b', 0u8, 'a', 0u8,
+        2u8, 5u8, 4u8,
+        2u8, 1u8, 2u8,
+        1u8, 2u8, 0x04u8, 0x04u8,
+        4u8, 0x24u8, 1u8,
+    ]
+    let r_unsorted: Result<(), FlexError> = try validate_buffer(unsorted_map)
+    assert r_unsorted == .Err(.UnsortedMapKeys { index: 1u64 })
+
+    // Duplicate map keys ["a", "a"] hand-crafted (both key offsets point to 0:'a')
+    let dup_map: [u8; 15] = [
+        'a', 0u8,
+        2u8, 3u8, 4u8,
+        2u8, 1u8, 2u8,
+        1u8, 2u8, 0x04u8, 0x04u8,
+        4u8, 0x24u8, 1u8,
+    ]
+    let r_dup: Result<(), FlexError> = try validate_buffer(dup_map)
+    assert r_dup == .Err(.DuplicateMapKey)
+
+    // Map length mismatch (keys_len = 1, map_len = 2)
+    let mismatch_map: [u8; 15] = [
+        'a', 0u8,
+        1u8, 3u8, 4u8,
+        2u8, 1u8, 2u8,
+        1u8, 2u8, 0x04u8, 0x04u8,
+        4u8, 0x24u8, 1u8,
+    ]
+    let r_mm: Result<MapReader, FlexError> = try get_root(mismatch_map)?.as_map()
+    assert r_mm.err() == .Some(.MapLengthMismatch { keys_len: 1u64, values_len: 2u64 })
+
+    // Invalid map keys vector width (3 instead of 1/2/4/8)
+    let bad_kw_map: [u8; 7] = [0u8, 0u8, 3u8, 0u8, 0u8, 0x24u8, 1u8]
+    let r_kw: Result<MapReader, FlexError> = try get_root(bad_kw_map)?.as_map()
+    assert r_kw.err() == .Some(.InvalidMapKeysVectorWidth { width: 3u64 })
+}
+
+test "security: self-referential cycle hits MaxDepthExceeded and DAG bomb hits NodeLimitExceeded" {
+    // Self-referential 1-element Vector pointing back to itself (offset = 0 at elem 0!):
+    // addr 0: len = 1
+    // addr 1: elem0 = offset 0 (1 - 0 = 1 -> points back to addr 1!)
+    // addr 2: type0 = Vector | W8 = 0x28
+    // addr 3: root_off = 2 (3 - 2 = 1 -> points to addr 1)
+    // addr 4: root_type = Vector | W8 = 0x28
+    // addr 5: root_width = 1
+    let cyclic: [u8; 6] = [1u8, 0u8, 0x28u8, 2u8, 0x28u8, 1u8]
+    let r_cyc: Result<(), FlexError> = try validate_buffer(cyclic)
+    assert r_cyc == .Err(.MaxDepthExceeded { max_depth: MAX_DEPTH })
+
+    let r_val: Result<FlexValue, FlexError> = try to_value(get_root(cyclic)?)
+    assert r_val == .Err(.MaxDepthExceeded { max_depth: MAX_DEPTH })
+
+    let r_js: Result<str, FlexError> = try flexbuffer_to_json(cyclic)
+    assert r_js == .Err(.MaxDepthExceeded { max_depth: MAX_DEPTH })
+
+    // DAG amplification bomb: 24 levels where each vector has [prev, prev] => 2^24 = 16M logical nodes
+    // in just ~150 bytes! Must terminate fast with NodeLimitExceeded.
+    let bomb: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Level 0: empty vector at addr 1 (len=0 at addr 0)
+    bomb.push_byte(0u8)
+    let prev_addr: u64 = 1u64
+    for _ in 0u64..24u64 {
+        // 2-element heterogeneous vector [prev, prev]
+        bomb.push_byte(2u8) // length
+        let cur_addr: u64 = bomb.len()
+        let off0: u64 = cur_addr - prev_addr
+        let off1: u64 = (cur_addr + 1u64) - prev_addr
+        bomb.push_byte(off0.to_u8())
+        bomb.push_byte(off1.to_u8())
+        bomb.push_byte(0x28u8) // Vector | W8
+        bomb.push_byte(0x28u8) // Vector | W8
+        prev_addr = cur_addr
+    }
+    let root_off: u64 = bomb.len() - prev_addr
+    bomb.push_byte(root_off.to_u8())
+    bomb.push_byte(0x28u8)
+    bomb.push_byte(1u8)
+
+    let opts: ValidateOptions = ValidateOptions { max_depth: 64u64, max_nodes: 1000u64 }
+    let r_bomb: Result<(), FlexError> = try validate_buffer_with_options(bomb.view_of(), opts)
+    assert r_bomb == .Err(.NodeLimitExceeded { max_nodes: 1000u64 })
+}
+
+test "builder: rejects duplicate map keys, NUL in keys, and mismatched container states" {
+    let b: Builder = Builder.default()
+
+    // Duplicate map key
+    b.start_map()
+    b.map_i64("dup", 1i64)?
+    b.map_i64("dup", 2i64)?
+    let r_dup: Result<(), FlexError> = try b.end_map()
+    assert r_dup == .Err(.DuplicateMapKey)
+
+    // Key containing interior NUL byte
+    b.reset()
+    b.start_map()
+    let r_nul: Result<(), FlexError> = try b.map_i64("bad\0key", 1i64)
+    assert r_nul == .Err(.KeyContainsNull { at: 3u64 })
+
+    // Calling end_vector on open map
+    b.reset()
+    b.start_map()
+    let r_ev: Result<(), FlexError> = try b.end_vector()
+    assert r_ev == .Err(.InvalidBuilderState { code: 5u8 })
+
+    // Calling finish with unclosed container
+    b.reset()
+    b.start_vector()
+    let r_unclosed: Result<Vec<u8>, FlexError> = try b.finish()
+    assert r_unclosed == .Err(.InvalidBuilderState { code: 2u8 })
+
+    // Calling finish on empty builder
+    b.reset()
+    let r_empty: Result<Vec<u8>, FlexError> = try b.finish()
+    assert r_empty == .Err(.InvalidBuilderState { code: 3u8 })
+}
+
+test "scale: W16 strings, blobs, >255-element vectors, and 100-key Map O(log N) binary search" {
+    let b: Builder = Builder.new(BuilderOptions.share_all())
+
+    // Build a 300-byte string and 300-byte blob (forcing W16 length prefixes)
+    let long_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300u64)
+    for i in 0u64..300u64 {
+        long_bytes.push_byte((65u64 + (i % 26u64)).to_u8())
+    }
+    let long_str: str = long_bytes.to_str() ?? ""
+    assert long_str.len() == 300u64
+
+    let big_map_b: Builder = Builder.default()
+    big_map_b.map { mut m =>
+        // Insert 100 keys in reverse order to exercise sorting + W16 offsets + binary search
+        for rev in 0u64..100u64 {
+            let idx: u64 = 99u64 - rev
+            let pad: str = if idx < 10u64 { "key_0${idx}" } else { "key_${idx}" }
+            m.map_u64(pad, idx * 10u64)?
+        }
+        m.map_str("z_long_str", long_str)?
+        m.map_blob("z_long_blob", long_bytes.view_of())?
+        m.map_vector("z_many") { mut v =>
+            for i in 0u64..280u64 {
+                v.push_i64(i.to_i64() - 140i64)
+            }
+        }?
+    }?
+    let buf: Vec<u8> = big_map_b.finish()?
+    validate_buffer(buf.view_of())?
+
+    let m: MapReader = get_root(buf.view_of())?.as_map()?
+    assert m.len() == 103u64
+    // Verify every single key via O(log N) binary search
+    for idx in 0u64..100u64 {
+        let k: str = if idx < 10u64 { "key_0${idx}" } else { "key_${idx}" }
+        assert m.idx(k)?.as_u64()? == idx * 10u64
+    }
+    // Boundary misses: before first, between keys, after last
+    assert !m.contains_key("aaa")?
+    assert !m.contains_key("key_50a")?
+    assert !m.contains_key("zzzz")?
+
+    let rs: Reader = m.idx("z_long_str")?
+    assert rs.bitwidth() == .W16
+    assert rs.as_str()? == long_str
+
+    let rb: Reader = m.idx("z_long_blob")?
+    assert rb.bitwidth() == .W16
+    assert std.bytes.eq(rb.as_blob_slice()?, long_bytes.view_of())
+
+    let vm: VectorReader = m.idx("z_many")?.as_vector()?
+    assert vm.flexbuffer_type() == .VectorInt
+    assert vm.bitwidth() == .W16
+    assert vm.len() == 280u64
+    assert vm.idx(0u64)?.as_i64()? == -140i64
+    assert vm.idx(279u64)?.as_i64()? == 139i64
+
+    // Empty typed slice pushers + Builder.reset reuse + error describe smoke check
+    b.push_i64_slice([])
+    let ei: Vec<u8> = b.finish()?
+    validate_buffer(ei.view_of())?
+    assert get_root(ei.view_of())?.as_vector()?.is_empty()
+
+    b.push_f32_slice([])?
+    let ef: Vec<u8> = b.finish()?
+    validate_buffer(ef.view_of())?
+    assert get_root(ef.view_of())?.as_vector()?.is_empty()
+
+    b.push_bool_slice([])
+    let eb: Vec<u8> = b.finish()?
+    validate_buffer(eb.view_of())?
+    assert get_root(eb.view_of())?.as_vector()?.is_empty()
+
+    assert !FlexError.KeyNotFound.describe().is_empty()
+    assert !FlexError.OutOfBounds { at: 7u64 }.describe().is_empty()
+}

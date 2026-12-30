@@ -1,0 +1,12 @@
+/// Pure Blood Google FlexBuffers binary format implementation:
+/// zero-copy random-access Reader (O(log N) binary-search MapReader & O(1) VectorReader),
+/// deduplicating Builder (keys, strings, key vectors via std.SecureMap), FlexValue AST,
+/// and RFC 8259 JSON bridge.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native LLVM, Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "flexbuffers"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

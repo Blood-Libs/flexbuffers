@@ -1,0 +1,254 @@
+/// RFC 8259 JSON <-> FlexBuffers bridge built directly on `std.json` and `std.json.Writer`.
+///
+/// Enables converting any RFC 8259 JSON document into a compact, zero-copy random-access
+/// FlexBuffer (`json_to_flexbuffer`), and streaming any FlexBuffer directly back to compact
+/// RFC 8259 JSON (`flexbuffer_to_json`) without building an intermediate DOM.
+namespace flexbuffers
+
+// ---------------------------------------------------------------------------
+// JSON -> FlexBuffers
+// ---------------------------------------------------------------------------
+
+/// True iff JSON number text contains `.`, `e`, or `E` (or is `"-0"`), requiring floating-point storage.
+priv fn json_num_needs_float(text: str) -> bool {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    if n == 2u64 && raw[0] == '-' && raw[1] == '0' {
+        return true
+    }
+    for i in 0u64..n {
+        let c: u8 = raw[i]
+        if c == '.' || c == 'e' || c == 'E' {
+            return true
+        }
+    }
+    false
+}
+
+/// Pushes a `std.json.Value` into `b`, preserving exact `i64`/`u64` integer precision where possible
+/// and resolving duplicate JSON object keys with last-key-wins semantics.
+priv fn push_json_value(mut b: Builder, jv: std.json.Value, depth: u64, max_depth: u64) fails { FlexError } {
+    if depth > max_depth {
+        fail FlexError.MaxDepthExceeded { max_depth }
+    }
+    match jv {
+        .Null => b.push_null(),
+        .Bool { value } => b.push_bool(value),
+        .Str { value } => b.push_str(value),
+        .Number { value } => {
+            if !json_num_needs_float(value.text) {
+                if jv.as_i64() is .Some(n) {
+                    b.push_i64(n)
+                    return
+                }
+                if jv.as_u64() is .Some(u) {
+                    b.push_u64(u)
+                    return
+                }
+            }
+            match jv.as_f64() {
+                .Some(f) => {
+                    if !std.f64.is_finite(f) {
+                        fail FlexError.InvalidJson { at: 0u64 }
+                    }
+                    b.push_f64(f)
+                },
+                .None => fail FlexError.InvalidJson { at: 0u64 },
+            }
+        },
+        .List { items } => {
+            b.start_vector()
+            let n: u64 = items.len()
+            for i in 0u64..n {
+                push_json_value(mut b, items.get(i), depth + 1u64, max_depth)?
+            }
+            b.end_vector()?
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            // Deduplicate RFC 8259 duplicate keys using last-key-wins via a pure SecureMap.
+            let last_idx: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(default_sip_key())
+            for i in 0u64..n {
+                last_idx.insert(keys.get(i).clone(), i)
+            }
+            b.start_map()
+            for i in 0u64..n {
+                let k: view str = keys.get(i)
+                if last_idx.get_view_str(k) is .Some(winner) {
+                    if winner == i {
+                        b.push_key(k)?
+                        push_json_value(mut b, values.get(i), depth + 1u64, max_depth)?
+                    }
+                }
+            }
+            b.end_map()?
+        },
+    }
+}
+
+/// Parses RFC 8259 JSON text and encodes it into a FlexBuffers binary payload (`BuilderOptions.default()`).
+pub fn json_to_flexbuffer(json_str: str) -> Vec<u8> fails { FlexError } {
+    json_to_flexbuffer_with_options(json_str, BuilderOptions.default())?
+}
+
+/// Parses RFC 8259 JSON text and encodes it into a FlexBuffers binary payload using `opts`.
+pub fn json_to_flexbuffer_with_options(json_str: str, opts: BuilderOptions) -> Vec<u8> fails { FlexError } {
+    json_bytes_to_flexbuffer_with_options(json_str, opts)?
+}
+
+/// Parses RFC 8259 JSON UTF-8 bytes and encodes them into a FlexBuffers binary payload.
+pub fn json_bytes_to_flexbuffer(json_bytes: [u8]) -> Vec<u8> fails { FlexError } {
+    json_bytes_to_flexbuffer_with_options(json_bytes, BuilderOptions.default())?
+}
+
+/// Parses RFC 8259 JSON UTF-8 bytes and encodes them into a FlexBuffers binary payload using `opts`.
+pub fn json_bytes_to_flexbuffer_with_options(json_bytes: [u8], opts: BuilderOptions) -> Vec<u8> fails { FlexError } {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse_bytes(json_bytes)?
+    } catch {
+        std.json.Bad { at, .. } => fail FlexError.InvalidJson { at },
+    }
+    let b: Builder = Builder.new(opts)
+    push_json_value(mut b, parsed, 0u64, MAX_DEPTH)?
+    b.finish()?
+}
+
+// ---------------------------------------------------------------------------
+// FlexBuffers -> JSON (streaming directly into std.json.Writer)
+// ---------------------------------------------------------------------------
+
+/// Streams a zero-copy `Reader` directly into `w` without building an intermediate DOM.
+priv fn write_reader_json_inner(
+    r: Reader,
+    mut w: std.json.Writer,
+    depth: u64,
+    opts: ValidateOptions,
+    mut remaining_nodes: u64,
+) fails { FlexError } {
+    if depth > opts.max_depth {
+        fail FlexError.MaxDepthExceeded { max_depth: opts.max_depth }
+    }
+    if remaining_nodes == 0u64 {
+        fail FlexError.NodeLimitExceeded { max_nodes: opts.max_nodes }
+    }
+    remaining_nodes -= 1u64
+
+    match r.flexbuffer_type() {
+        .Null => w.null(),
+        .Bool => w.bool(r.get_bool()?),
+        .Int => w.i64(r.get_i64()?),
+        .UInt => w.u64(r.get_u64()?),
+        .Float => {
+            if r.bitwidth() == .W32 {
+                w.f32(r.get_f32()?)
+            } else {
+                w.f64(r.get_f64()?)
+            }
+        },
+        .String => w.str(r.get_str()?),
+        .Key => w.str(r.get_key()?),
+        .Blob => {
+            let bs: [u8] = r.get_blob_slice()?
+            w.begin_array()
+            for i in 0u64..bs.len() {
+                w.u64(bs[i].to_u64())
+            }
+            w.end_array()
+        },
+        .Map => {
+            let m: MapReader = r.get_map()?
+            w.begin_object()
+            for i in 0u64..m.len() {
+                let k: str = m.key_str_at(i)?
+                w.key(k)
+                let child: Reader = m.value_at(i)?
+                write_reader_json_inner(child, mut w, depth + 1u64, opts, mut remaining_nodes)?
+            }
+            w.end_object()
+        },
+        ty if ty.is_vector() => {
+            let v: VectorReader = r.get_vector()?
+            w.begin_array()
+            for i in 0u64..v.len() {
+                let child: Reader = v.idx(i)?
+                write_reader_json_inner(child, mut w, depth + 1u64, opts, mut remaining_nodes)?
+            }
+            w.end_array()
+        },
+        _ => fail FlexError.InvalidPackedType { byte: pack_type(r.flexbuffer_type(), r.bitwidth()) },
+    }
+}
+
+/// Streams a `Reader` into an existing `std.json.Writer` using default depth/node limits.
+pub fn write_reader_json(r: Reader, mut w: std.json.Writer) fails { FlexError } {
+    let opts: ValidateOptions = ValidateOptions.default()
+    let remaining: u64 = opts.max_nodes
+    write_reader_json_inner(r, mut w, 0u64, opts, mut remaining)?
+}
+
+/// Converts a `Reader` directly to compact RFC 8259 JSON text.
+pub fn reader_to_json(r: Reader) -> str fails { FlexError } {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_reader_json(r, mut w)?
+    w.finish()
+}
+
+/// Converts a FlexBuffers binary buffer directly to compact RFC 8259 JSON text.
+pub fn flexbuffer_to_json(buf: [u8]) -> str fails { FlexError } {
+    flexbuffer_to_json_with_options(buf, ValidateOptions.default())?
+}
+
+/// Converts a FlexBuffers binary buffer directly to compact RFC 8259 JSON text under `opts`.
+pub fn flexbuffer_to_json_with_options(buf: [u8], opts: ValidateOptions) -> str fails { FlexError } {
+    let root: Reader = get_root(buf)?
+    let w: std.json.Writer = std.json.Writer.new()
+    let remaining: u64 = opts.max_nodes
+    write_reader_json_inner(root, mut w, 0u64, opts, mut remaining)?
+    w.finish()
+}
+
+/// Serializes an owned `FlexValue` to compact RFC 8259 JSON text.
+priv fn write_value_json(v: FlexValue, mut w: std.json.Writer) {
+    match v {
+        .Null => w.null(),
+        .Bool(b) => w.bool(b),
+        .Int(n) => w.i64(n),
+        .UInt(u) => w.u64(u),
+        .Float(f) => w.f64(f),
+        .String(s) => w.str(s),
+        .Key(k) => w.str(k),
+        .Blob(bs) => {
+            w.begin_array()
+            for i in 0u64..bs.len() {
+                w.u64(bs[i].to_u64())
+            }
+            w.end_array()
+        },
+        .Vector(items) => {
+            w.begin_array()
+            for i in 0u64..items.len() {
+                if items.get_view(i) is .Some(elem) {
+                    write_value_json(elem, mut w)
+                }
+            }
+            w.end_array()
+        },
+        .Map(entries) => {
+            w.begin_object()
+            for i in 0u64..entries.len() {
+                if entries.get_view(i) is .Some(entry) {
+                    w.key(entry.key)
+                    write_value_json(entry.value, mut w)
+                }
+            }
+            w.end_object()
+        },
+    }
+}
+
+/// Serializes a `FlexValue` to compact RFC 8259 JSON text.
+pub fn value_to_json(v: FlexValue) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_value_json(v, mut w)
+    w.finish()
+}

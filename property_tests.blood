@@ -1,0 +1,307 @@
+/// Seeded `std.Tape` property and fuzz tests covering:
+/// 1. Arbitrary & mutated byte fuzzing (no traps/panics in get_root, validate_buffer, to_value, flexbuffer_to_json, lookups).
+/// 2. Random nested `FlexValue` tree round-trips across all `BuilderOptions` sharing combinations.
+/// 3. Random JSON -> FlexBuffers -> Reader -> JSON round-trip & second-pass binary idempotence.
+/// 4. Typed & fixed-length vector promotion across all BitWidth boundaries.
+namespace flexbuffers
+
+/// Draws a small ASCII identifier string (no NUL bytes, safe for map keys and JSON strings).
+priv fn draw_ascii_str(mut t: std.Tape, max_len: u64) -> str {
+    let len: u64 = t.pick(max_len + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        let ch: u8 = (97u64 + t.pick(26u64)).to_u8()
+        out.push_byte(ch)
+    }
+    out.to_str() ?? ""
+}
+
+/// Draws a `BuilderOptions` from `t`.
+priv fn draw_builder_opts(mut t: std.Tape) -> BuilderOptions {
+    BuilderOptions {
+        share_keys: t.pick(2u64) == 1u64,
+        share_strings: t.pick(2u64) == 1u64,
+        share_key_vectors: t.pick(2u64) == 1u64,
+    }
+}
+
+/// Draws an arbitrary nested `FlexValue` (depth-bounded, sorted unique keys in maps for exact equality).
+priv fn draw_flex_value(mut t: std.Tape, depth: u64) -> FlexValue {
+    let max_tag: u64 = if depth >= 3u64 { 7u64 } else { 9u64 }
+    let tag: u64 = t.pick(max_tag)
+    match tag {
+        0u64 => .Null,
+        1u64 => .Bool(t.pick(2u64) == 1u64),
+        2u64 => {
+            // Mix boundary signed integers with arbitrary picks
+            let kind: u64 = t.pick(6u64)
+            let v: i64 = match kind {
+                0u64 => -128i64,
+                1u64 => 127i64,
+                2u64 => -32768i64,
+                3u64 => 100000i64,
+                4u64 => std.i64.MIN,
+                _ => t.pick(1000u64).to_i64() - 500i64,
+            }
+            .Int(v)
+        },
+        3u64 => {
+            let kind: u64 = t.pick(5u64)
+            let v: u64 = match kind {
+                0u64 => 0u64,
+                1u64 => 255u64,
+                2u64 => 65535u64,
+                3u64 => std.u64.MAX,
+                _ => t.pick(100000u64),
+            }
+            .UInt(v)
+        },
+        4u64 => {
+            let kind: u64 = t.pick(4u64)
+            let v: f64 = match kind {
+                0u64 => 0.0,
+                1u64 => 1.5,
+                2u64 => -12.75,
+                _ => 3.141592653589793,
+            }
+            .Float(v)
+        },
+        5u64 => .String(draw_ascii_str(mut t, 12u64)),
+        6u64 => {
+            let blen: u64 = t.pick(8u64)
+            let bs: Vec<u8> = Vec.with_capacity_u8(blen)
+            for _ in 0u64..blen {
+                bs.push(t.pick(256u64).to_u8())
+            }
+            .Blob(move bs)
+        },
+        7u64 => {
+            let vlen: u64 = t.pick(6u64)
+            let items: Vec<FlexValue> = Vec.with_capacity<FlexValue>(vlen)
+            for _ in 0u64..vlen {
+                items.push(draw_flex_value(mut t, depth + 1u64))
+            }
+            .Vector(move items)
+        },
+        _ => {
+            let mlen: u64 = t.pick(6u64)
+            let entries: Vec<FlexEntry> = Vec.with_capacity<FlexEntry>(mlen)
+            let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(default_sip_key())
+            for _ in 0u64..mlen {
+                let k: str = draw_ascii_str(mut t, 8u64)
+                if !seen.contains_str(k) {
+                    let _ = seen.ensure_str(k, true)
+                    let v: FlexValue = draw_flex_value(mut t, depth + 1u64)
+                    entries.push(FlexEntry { key: move k, value: move v })
+                }
+            }
+            // Sort entries canonically by key so decoded FlexValue.Map compares equal directly
+            entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
+            .Map(move entries)
+        },
+    }
+}
+
+/// Draws a JSON-compatible `FlexValue` (no Blob/Key, finite floats, signed/unsigned ints).
+priv fn draw_json_value_ast(mut t: std.Tape, depth: u64) -> FlexValue {
+    let max_tag: u64 = if depth >= 3u64 { 5u64 } else { 7u64 }
+    let tag: u64 = t.pick(max_tag)
+    match tag {
+        0u64 => .Null,
+        1u64 => .Bool(t.pick(2u64) == 1u64),
+        2u64 => .Int(t.pick(2000u64).to_i64() - 1000i64),
+        3u64 => {
+            let kind: u64 = t.pick(3u64)
+            let f: f64 = match kind {
+                0u64 => 0.25,
+                1u64 => -7.5,
+                _ => 3.141592653589793,
+            }
+            .Float(f)
+        },
+        4u64 => .String(draw_ascii_str(mut t, 10u64)),
+        5u64 => {
+            let vlen: u64 = t.pick(5u64)
+            let items: Vec<FlexValue> = Vec.with_capacity<FlexValue>(vlen)
+            for _ in 0u64..vlen {
+                items.push(draw_json_value_ast(mut t, depth + 1u64))
+            }
+            .Vector(move items)
+        },
+        _ => {
+            let mlen: u64 = t.pick(5u64)
+            let entries: Vec<FlexEntry> = Vec.with_capacity<FlexEntry>(mlen)
+            let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(default_sip_key())
+            for _ in 0u64..mlen {
+                let k: str = draw_ascii_str(mut t, 6u64)
+                if !seen.contains_str(k) {
+                    let _ = seen.ensure_str(k, true)
+                    let v: FlexValue = draw_json_value_ast(mut t, depth + 1u64)
+                    entries.push(FlexEntry { key: move k, value: move v })
+                }
+            }
+            entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
+            .Map(move entries)
+        },
+    }
+}
+
+test "prop: random nested FlexValue tree round-trips across all BuilderOptions" (_seed: u64, mut t: std.Tape) {
+    let opts: BuilderOptions = draw_builder_opts(mut t)
+    let val: FlexValue = draw_flex_value(mut t, 0u64)
+    let encoded: Vec<u8> = from_value_with_options(val, opts)?
+    validate_buffer(encoded.view_of())?
+    let root: Reader = get_root(encoded.view_of())?
+    let decoded: FlexValue = to_value(root)?
+    assert decoded == val
+
+    // If root is a Map, verify O(log N) lookup hits every key and misses absent sentinel
+    match val {
+        .Map(entries) => {
+            let m: MapReader = root.as_map()?
+            assert m.len() == entries.len()
+            for i in 0u64..entries.len() {
+                if entries.get_view(i) is .Some(e) {
+                    let found: Reader = m.idx(e.key)?
+                    let dec_v: FlexValue = to_value(found)?
+                    assert dec_v == e.value
+                }
+            }
+            assert m.get("__definitely_absent_key_999__")?.is_none()
+        },
+        _ => {},
+    }
+}
+
+test "prop: JSON -> FlexBuffers -> Reader -> JSON round-trip and binary idempotence" (_seed: u64, mut t: std.Tape) {
+    let opts: BuilderOptions = draw_builder_opts(mut t)
+    let ast: FlexValue = draw_json_value_ast(mut t, 0u64)
+    let json1: str = value_to_json(ast)
+
+    let fb1: Vec<u8> = json_to_flexbuffer_with_options(json1, opts)?
+    validate_buffer(fb1.view_of())?
+    let json2: str = flexbuffer_to_json(fb1.view_of())?
+    assert json2 == json1
+
+    // Second pass must emit identical FlexBuffers bytes
+    let fb2: Vec<u8> = json_to_flexbuffer_with_options(json2, opts)?
+    assert std.bytes.eq(fb1.view_of(), fb2.view_of())
+}
+
+test "prop: arbitrary and mutated byte buffers never trap in get_root, validate_buffer, to_value, or flexbuffer_to_json" (_seed: u64, mut t: std.Tape) {
+    let mode: u64 = t.pick(2u64)
+    let buf: Vec<u8> = if mode == 0u64 {
+        // Purely arbitrary byte soup (0..=96 bytes)
+        let n: u64 = t.pick(97u64)
+        let v: Vec<u8> = Vec.with_capacity_u8(n)
+        for _ in 0u64..n {
+            v.push(t.pick(256u64).to_u8())
+        }
+        v
+    } else {
+        // Start from a valid FlexBuffer and apply 1..=4 random byte mutations/truncations
+        let seed_val: FlexValue = draw_flex_value(mut t, 0u64)
+        let base: Vec<u8> = from_value(seed_val)?
+        let muts: u64 = 1u64 + t.pick(4u64)
+        for _ in 0u64..muts {
+            if !base.is_empty() {
+                let op: u64 = t.pick(3u64)
+                if op == 0u64 {
+                    let pos: u64 = t.pick(base.len())
+                    base[pos] = t.pick(256u64).to_u8()
+                } else if op == 1u64 {
+                    let new_len: u64 = t.pick(base.len())
+                    base.truncate(new_len)
+                } else {
+                    base.push(t.pick(256u64).to_u8())
+                }
+            }
+        }
+        base
+    }
+
+    let opts: ValidateOptions = ValidateOptions { max_depth: 64u64, max_nodes: 4096u64 }
+    let _ = try validate_buffer_with_options(buf.view_of(), opts)
+    let _ = try flexbuffer_to_json_with_options(buf.view_of(), opts)
+    let root_res: Result<Reader, FlexError> = try get_root(buf.view_of())
+    match root_res {
+        .Ok(r) => {
+            let _ = try to_value_with_options(r, opts)
+            let _ = try r.as_i64()
+            let _ = try r.as_u64()
+            let _ = try r.as_f64()
+            let _ = try r.as_bool()
+            let _ = try r.as_str_slice()
+            let _ = try r.as_blob_slice()
+            match try r.as_map() {
+                .Ok(m) => {
+                    let _ = try m.idx("a")
+                    let _ = try m.get("z")
+                    if !m.is_empty() {
+                        let _ = try m.key_at(0u64)
+                        let _ = try m.value_at(0u64)
+                    }
+                },
+                .Err(_) => {},
+            }
+            match try r.as_vector() {
+                .Ok(v) => {
+                    if !v.is_empty() {
+                        let _ = try v.idx(0u64)
+                    }
+                },
+                .Err(_) => {},
+            }
+        },
+        .Err(_) => {},
+    }
+    assert true
+}
+
+test "prop: typed and fixed-length vector promotion matches builder vs slice pushers" (_seed: u64, mut t: std.Tape) {
+    let n: u64 = t.pick(10u64)
+    let xs: Vec<i64> = Vec.with_capacity<i64>(n)
+    for _ in 0u64..n {
+        let bkind: u64 = t.pick(4u64)
+        let v: i64 = match bkind {
+            0u64 => t.pick(256u64).to_i64() - 128i64,
+            1u64 => t.pick(65536u64).to_i64() - 32768i64,
+            2u64 => 1_000_000i64 - t.pick(2_000_000u64).to_i64(),
+            _ => std.i64.MIN + t.pick(1000u64).to_i64(),
+        }
+        xs.push(v)
+    }
+
+    // Build via start_vector + push_i64
+    let b1: Builder = Builder.default()
+    b1.start_vector()
+    for i in 0u64..n {
+        b1.push_i64(xs[i])
+    }
+    b1.end_vector()?
+    let buf1: Vec<u8> = b1.finish()?
+
+    // Build via push_i64_slice + finish (for n > 0; for n == 0, push_i64_slice emits VectorInt while empty start_vector emits Vector)
+    if n > 0u64 {
+        let b2: Builder = Builder.default()
+        b2.push_i64_slice(xs.view_of())
+        let buf2: Vec<u8> = b2.finish()?
+        // Bit-for-bit identical!
+        assert std.bytes.eq(buf1.view_of(), buf2.view_of())
+    }
+
+    validate_buffer(buf1.view_of())?
+    let vr: VectorReader = get_root(buf1.view_of())?.as_vector()?
+    assert vr.len() == n
+    let expected_ty: FlexBufferType = match n {
+        0u64 => .Vector,
+        2u64 => .VectorInt2,
+        3u64 => .VectorInt3,
+        4u64 => .VectorInt4,
+        _ => .VectorInt,
+    }
+    assert vr.flexbuffer_type() == expected_ty
+    for i in 0u64..n {
+        assert vr.idx(i)?.as_i64()? == xs[i]
+    }
+}

@@ -1,0 +1,82 @@
+/// Error types for FlexBuffers reading, validation, building, and JSON conversion.
+///
+/// Every variant of `FlexError` is `@derive(Copy, Eq, Show)` so even failure paths
+/// perform zero heap allocations.
+namespace flexbuffers
+
+/// All errors returned by FlexBuffers readers, validators, builders, and JSON bridges.
+@derive(Copy, Eq, Show)
+pub enum FlexError {
+    /// A buffer offset, prefix slot, length, or relative pointer fell outside `[0..buf.len())`.
+    OutOfBounds { at: u64 },
+    /// A packed type byte `(flex_type << 2) | bit_width` decoded to an unknown `FlexBufferType`.
+    InvalidPackedType { byte: u8 },
+    /// The final byte of a FlexBuffer was not a valid root byte width (`1`, `2`, `4`, or `8`).
+    InvalidRootWidth { width: u8 },
+    /// A Map's keys-vector byte width slot was not `1`, `2`, `4`, or `8`.
+    InvalidMapKeysVectorWidth { width: u64 },
+    /// A `Float` or `VectorFloat` encoded an unsupported bit width (`W8` or `W16`).
+    InvalidFloatWidth { width: BitWidth },
+    /// The root or aligned value slot violated required FlexBuffers alignment.
+    AlignmentError { offset: u64, align: u64 },
+    /// A typed accessor encountered a different `FlexBufferType` than expected.
+    UnexpectedType { expected: FlexBufferType, actual: FlexBufferType },
+    /// An operation encountered a different `BitWidth` than expected.
+    UnexpectedBitWidth { expected: BitWidth, actual: BitWidth },
+    /// Attempted to view a non-vector `FlexBufferType` as a `VectorReader`.
+    CannotIndexAsVector { actual: FlexBufferType },
+    /// Vector or map positional index was `>= len`.
+    IndexOutOfBounds { index: u64, len: u64 },
+    /// Binary search in a `MapReader` did not find the requested key.
+    KeyNotFound,
+    /// A `String` or `Key` lacked its required trailing `0x00` NUL terminator.
+    MissingNullTerminator { at: u64 },
+    /// A `String` or `Key` contained ill-formed UTF-8 bytes.
+    InvalidUtf8 { at: u64 },
+    /// A Map's keys vector length disagreed with its values vector length.
+    MapLengthMismatch { keys_len: u64, values_len: u64 },
+    /// A Map contained keys that were not strictly ascending in lexicographical byte order.
+    UnsortedMapKeys { index: u64 },
+    /// A Map contained duplicate keys (detected during building or validation).
+    DuplicateMapKey,
+    /// A Map key contained an interior `0x00` NUL byte, which FlexBuffers C-string keys forbid.
+    KeyContainsNull { at: u64 },
+    /// Container nesting exceeded the configured `max_depth` (default `64`).
+    MaxDepthExceeded { max_depth: u64 },
+    /// Total visited nodes exceeded the configured `max_nodes` amplification guard.
+    NodeLimitExceeded { max_nodes: u64 },
+    /// Integer arithmetic or numeric conversion overflowed the target range.
+    Overflow,
+    /// Builder container stack mismatch (e.g. `end_vector` inside a map, unclosed container, or empty root).
+    InvalidBuilderState { code: u8 },
+    /// Input JSON text was malformed or contained a number out of IEEE-754 finite range.
+    InvalidJson { at: u64 },
+}
+
+/// Returns a concise human-readable diagnostic string describing `err`.
+pub fn FlexError.describe(err: FlexError) -> str {
+    match err {
+        .OutOfBounds { at } => "flexbuffer out of bounds at byte ${at}",
+        .InvalidPackedType { byte } => "invalid flexbuffer packed type byte ${byte}",
+        .InvalidRootWidth { width } => "invalid flexbuffer root byte width ${width}",
+        .InvalidMapKeysVectorWidth { width } => "invalid map keys vector byte width ${width}",
+        .InvalidFloatWidth { width } => "unsupported float bit width ${width}",
+        .AlignmentError { offset, align } => "flexbuffer alignment error: offset ${offset} not aligned to ${align}",
+        .UnexpectedType { expected, actual } => "unexpected flexbuffer type: expected ${expected}, got ${actual}",
+        .UnexpectedBitWidth { expected, actual } => "unexpected flexbuffer bit width: expected ${expected}, got ${actual}",
+        .CannotIndexAsVector { actual } => "cannot index flexbuffer type ${actual} as vector",
+        .IndexOutOfBounds { index, len } => "flexbuffer index ${index} out of bounds for length ${len}",
+        .KeyNotFound => "flexbuffer map key not found",
+        .MissingNullTerminator { at } => "missing NUL terminator at byte ${at}",
+        .InvalidUtf8 { at } => "invalid UTF-8 bytes at byte ${at}",
+        .MapLengthMismatch { keys_len, values_len } => "map length mismatch: ${keys_len} keys vs ${values_len} values",
+        .UnsortedMapKeys { index } => "map keys are not strictly sorted at index ${index}",
+        .DuplicateMapKey => "duplicate key in flexbuffer map",
+        .KeyContainsNull { at } => "flexbuffer map key contains interior NUL byte at ${at}",
+        .MaxDepthExceeded { max_depth } => "flexbuffer nesting depth exceeded limit ${max_depth}",
+        .NodeLimitExceeded { max_nodes } => "flexbuffer node visit budget exceeded limit ${max_nodes}",
+        .Overflow => "flexbuffer integer or offset overflow",
+        .InvalidBuilderState { code } => "invalid flexbuffer builder state (code ${code})",
+        .InvalidJson { at } => "invalid JSON input at byte ${at}",
+    }
+}

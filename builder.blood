@@ -1,0 +1,996 @@
+/// FlexBuffers binary Builder with automatic minimum BitWidth packing, typed & fixed-length
+/// vector promotion, lexicographically sorted maps, and optional HashDoS-safe deduplication
+/// of keys, strings, and map key vectors via `std.SecureMap` (`caps: []`, 0 `unsafe`).
+///
+/// Produces bit-for-bit compatible FlexBuffers binary payloads conforming to Google's
+/// `google/flatbuffers` FlexBuffers specification.
+namespace flexbuffers
+
+/// Default deterministic 128-bit SipHash key (`"flexbufsshare_po"`) for `std.SecureMap` under `caps: []`.
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x66u8, 0x6cu8, 0x65u8, 0x78u8, 0x62u8, 0x75u8, 0x66u8, 0x73u8,
+        0x73u8, 0x68u8, 0x61u8, 0x72u8, 0x65u8, 0x5fu8, 0x70u8, 0x6fu8,
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// BuilderOptions
+// ---------------------------------------------------------------------------
+
+/// Controls deduplication pools inside `Builder`.
+///
+/// - `share_keys`: deduplicates NUL-terminated map keys (enabled by default, matching Google FlatBuffers).
+/// - `share_strings`: deduplicates `String` payloads (length prefix + UTF-8 bytes + NUL).
+/// - `share_key_vectors`: deduplicates identical sorted `VectorKey` tables shared across maps.
+@derive(Copy, Eq, Show)
+pub struct BuilderOptions {
+    pub share_keys: bool = true,
+    pub share_strings: bool = false,
+    pub share_key_vectors: bool = false,
+}
+
+/// Default options (`share_keys: true`, `share_strings: false`, `share_key_vectors: false`).
+@inline
+pub fn BuilderOptions.default() -> BuilderOptions {
+    BuilderOptions { share_keys: true, share_strings: false, share_key_vectors: false }
+}
+
+/// Disables all sharing pools.
+@inline
+pub fn BuilderOptions.share_none() -> BuilderOptions {
+    BuilderOptions { share_keys: false, share_strings: false, share_key_vectors: false }
+}
+
+/// Enables key and string deduplication.
+@inline
+pub fn BuilderOptions.share_keys_and_strings() -> BuilderOptions {
+    BuilderOptions { share_keys: true, share_strings: true, share_key_vectors: false }
+}
+
+/// Enables key, string, and key-vector deduplication.
+@inline
+pub fn BuilderOptions.share_all() -> BuilderOptions {
+    BuilderOptions { share_keys: true, share_strings: true, share_key_vectors: true }
+}
+
+// ---------------------------------------------------------------------------
+// Internal builder stack representations
+// ---------------------------------------------------------------------------
+
+/// Pending value on the builder's stack prior to being committed into a vector, map, or root.
+@derive(Copy, Eq, Show)
+priv enum StackVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Key(u64),
+    Ref { fxb_type: FlexBufferType, address: u64, child_width: BitWidth },
+}
+
+/// Cached string or key-vector location in the builder buffer.
+@derive(Copy, Eq, Show)
+priv struct CachedRef {
+    address: u64,
+    child_width: BitWidth,
+}
+
+/// Open container frame on the builder's nesting stack.
+@derive(Copy, Eq, Show)
+priv struct ContainerFrame {
+    is_map: bool,
+    start: u64,
+    is_root: bool,
+}
+
+/// Key/value entry extracted for safe, `unsafe`-free in-memory map sorting.
+@derive(Copy)
+priv struct KeyValPair {
+    key_addr: u64,
+    val: StackVal,
+}
+
+@inline
+priv fn StackVal.fxb_type(v: StackVal) -> FlexBufferType {
+    match v {
+        .Null => .Null,
+        .Bool(_) => .Bool,
+        .Int(_) => .Int,
+        .UInt(_) => .UInt,
+        .Float(_) => .Float,
+        .Key(_) => .Key,
+        .Ref { fxb_type, .. } => fxb_type,
+    }
+}
+
+@inline
+priv fn StackVal.is_inline(v: StackVal) -> bool {
+    v.fxb_type().is_inline()
+}
+
+@inline
+priv fn StackVal.width_or_child_width(v: StackVal) -> BitWidth {
+    match v {
+        .Null | .Bool(_) | .Key(_) => .W8,
+        .Int(x) => BitWidth.for_i64(x),
+        .UInt(x) => BitWidth.for_u64(x),
+        .Float(x) => BitWidth.for_f64(x),
+        .Ref { child_width, .. } => child_width,
+    }
+}
+
+@inline
+priv fn StackVal.address_opt(v: StackVal) -> Option<u64> {
+    match v {
+        .Key(addr) => .Some(addr),
+        .Ref { address, .. } => .Some(address),
+        _ => .None,
+    }
+}
+
+/// Computes the minimum `BitWidth` required to store `v` at slot `idx` (including container prefix)
+/// of a vector/map/root starting at `vector_start`.
+priv fn StackVal.width_in_vector(v: StackVal, vector_start: u64, idx: u64) -> BitWidth {
+    match v {
+        .Null | .Bool(_) => .W8,
+        .Int(x) => BitWidth.for_i64(x),
+        .UInt(x) => BitWidth.for_u64(x),
+        .Float(x) => BitWidth.for_f64(x),
+        .Key(addr) | .Ref { address: addr, .. } => {
+            let widths: [BitWidth; 4] = [.W8, .W16, .W32, .W64]
+            for i in 0u64..4u64 {
+                let w: BitWidth = widths[i]
+                let bytes: u64 = w.n_bytes()
+                let rem: u64 = vector_start % bytes
+                let pad: u64 = if rem == 0u64 { 0u64 } else { bytes - rem }
+                let written_at: u64 = vector_start + pad + idx * bytes
+                let offset: u64 = written_at - addr
+                if BitWidth.for_u64(offset).to_u8() <= w.to_u8() {
+                    return w
+                }
+            }
+            .W64
+        },
+    }
+}
+
+/// Computes the canonical FlexBuffers packed-type byte for `v` stored in a parent of `parent_width`.
+@inline
+priv fn StackVal.packed_type(v: StackVal, parent_width: BitWidth) -> u8 {
+    let w: BitWidth = if v.is_inline() {
+        BitWidth.max_width(parent_width, v.width_or_child_width())
+    } else {
+        v.width_or_child_width()
+    }
+    pack_type(v.fxb_type(), w)
+}
+
+/// Writes `v` into `out` using slot width `width` (resolving backward relative offsets for references).
+priv fn store_stack_val(mut out: std.bytes.Bytes, v: StackVal, width: BitWidth) fails { FlexError } {
+    match v.address_opt() {
+        .Some(addr) => {
+            let here: u64 = out.len()
+            let off: u64 = checked_sub_u64(here, addr)?
+            write_u64_le(mut out, off, width)
+        },
+        .None => match v {
+            .Null => write_u64_le(mut out, 0u64, width),
+            .Bool(b) => write_u64_le(mut out, if b { 1u64 } else { 0u64 }, width),
+            .Int(x) => write_i64_le(mut out, x, width),
+            .UInt(x) => write_u64_le(mut out, x, width),
+            .Float(x) => write_f64_le(mut out, x, width)?,
+            _ => fail FlexError.InvalidBuilderState { code: 1u8 },
+        },
+    }
+}
+
+/// Chooses the most compact official typed or fixed-length vector type for `elem_type` and `len`.
+@inline
+priv fn typed_vec_for(elem_type: FlexBufferType, len: u64) -> FlexBufferType {
+    match elem_type {
+        .Int => match len {
+            2u64 => .VectorInt2,
+            3u64 => .VectorInt3,
+            4u64 => .VectorInt4,
+            _ => .VectorInt,
+        },
+        .UInt => match len {
+            2u64 => .VectorUInt2,
+            3u64 => .VectorUInt3,
+            4u64 => .VectorUInt4,
+            _ => .VectorUInt,
+        },
+        .Float => match len {
+            2u64 => .VectorFloat2,
+            3u64 => .VectorFloat3,
+            4u64 => .VectorFloat4,
+            _ => .VectorFloat,
+        },
+        .Bool => .VectorBool,
+        .Key => .VectorKey,
+        // Never emit deprecated `VectorStringDeprecated`; fall back to heterogeneous `Vector`.
+        _ => .Vector,
+    }
+}
+
+/// Infers the most compact vector `FlexBufferType` for `elems[start..end]`.
+priv fn find_vector_type(elems: [StackVal]) -> FlexBufferType {
+    let n: u64 = elems.len()
+    if n == 0u64 {
+        return .Vector
+    }
+    let first_ty: FlexBufferType = elems[0].fxb_type()
+    for i in 1u64..n {
+        if elems[i].fxb_type() != first_ty {
+            return .Vector
+        }
+    }
+    typed_vec_for(first_ty, n)
+}
+
+/// Writes the root value, packed type byte, and root byte-width trailer.
+priv fn store_root(mut out: std.bytes.Bytes, root: StackVal) fails { FlexError } {
+    let root_width: BitWidth = root.width_in_vector(out.len(), 0u64)
+    align_bytes(mut out, root_width)
+    store_stack_val(mut out, root, root_width)?
+    out.push_byte(root.packed_type(root_width))
+    out.push_byte(root_width.n_bytes().to_u8())
+}
+
+/// Returns the NUL-terminated key slice stored in `buf` starting at `addr`.
+@inline
+priv fn key_slice_in_buf(buf: [u8], addr: u64) -> [u8] {
+    let n: u64 = buf.len()
+    let nul: u64 = std.bytes.find_byte(buf, addr, n, 0u8)
+    buf[addr..nul]
+}
+
+// ---------------------------------------------------------------------------
+// Builder
+// ---------------------------------------------------------------------------
+
+/// Stateful FlexBuffers binary encoder with optional key, string, and key-vector deduplication.
+pub struct Builder {
+    priv buf: std.bytes.Bytes,
+    priv values: Vec<StackVal>,
+    priv frames: Vec<ContainerFrame>,
+    priv opts: BuilderOptions,
+    priv key_pool: std.SecureMap<str, u64>,
+    priv string_pool: std.SecureMap<str, CachedRef>,
+    priv key_vec_pool: std.SecureMap<Vec<u8>, CachedRef>,
+    priv key_vec_scratch: std.bytes.Bytes,
+    priv finished: bool,
+}
+
+/// Creates a `Builder` with `opts` and the default deterministic `SipKey` (`caps: []`).
+pub fn Builder.new(opts: BuilderOptions) -> Builder {
+    Builder.new_with_key(opts, default_sip_key())
+}
+
+/// Creates a `Builder` with `BuilderOptions.default()` (`share_keys: true`).
+@inline
+pub fn Builder.default() -> Builder {
+    Builder.new(BuilderOptions.default())
+}
+
+/// Creates a `Builder` with explicit `opts` and caller-supplied 128-bit `sip_key`.
+pub fn Builder.new_with_key(opts: BuilderOptions, sip_key: std.crypto.SipKey) -> Builder {
+    Builder {
+        buf: std.bytes.Bytes.new(),
+        values: [],
+        frames: [],
+        opts,
+        key_pool: std.SecureMap.with_key<str, u64>(sip_key),
+        string_pool: std.SecureMap.with_key<str, CachedRef>(sip_key),
+        key_vec_pool: std.SecureMap.with_key<Vec<u8>, CachedRef>(sip_key),
+        key_vec_scratch: std.bytes.Bytes.new(),
+        finished: false,
+    }
+}
+
+/// Returns the active `BuilderOptions` of `b`.
+@inline
+pub fn Builder.options(b: Builder) -> BuilderOptions {
+    b.opts
+}
+
+/// Resets `b` so it can build a fresh FlexBuffer while reusing allocated capacity.
+pub fn Builder.reset(mut b: Builder) {
+    b.buf.clear()
+    b.values.clear()
+    b.frames.clear()
+    b.key_pool.clear()
+    b.string_pool.clear()
+    b.key_vec_pool.clear()
+    b.key_vec_scratch.clear()
+    b.finished = false
+}
+
+/// Borrows the current internal FlexBuffer byte slice.
+@inline
+pub fn Builder.view(b: Builder) -> [u8] {
+    b.buf.view_of()
+}
+
+/// Takes ownership of the built `Vec<u8>` buffer and resets `b` for reuse.
+pub fn Builder.take_buffer(mut b: Builder) -> Vec<u8> {
+    let old: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut b.buf, std.bytes.Bytes.new())
+    b.reset()
+    old.into_vec()
+}
+
+/// Finalizes the FlexBuffer if a single root value is pending on the stack, then returns the owned bytes.
+pub fn Builder.finish(mut b: Builder) -> Vec<u8> fails { FlexError } {
+    if !b.frames.is_empty() {
+        fail FlexError.InvalidBuilderState { code: 2u8 }
+    }
+    if !b.finished {
+        if b.values.len() != 1u64 {
+            fail FlexError.InvalidBuilderState { code: 3u8 }
+        }
+        let root: StackVal = b.values[0]
+        b.values.clear()
+        store_root(mut b.buf, root)?
+        b.finished = true
+    }
+    b.take_buffer()
+}
+
+// ---------------------------------------------------------------------------
+// Low-level scalar, string, blob, key, and slice pushers
+// ---------------------------------------------------------------------------
+
+/// Pushes a NUL-terminated `Key` onto the value stack, reusing the key pool when `share_keys` is enabled.
+/// Fails `FlexError.KeyContainsNull` if `key` contains an interior `0x00` byte.
+pub fn Builder.push_key(mut b: Builder, key: str) fails { FlexError } {
+    let raw: [u8] = key
+    let nul_pos: u64 = std.bytes.find_byte(raw, 0u64, raw.len(), 0u8)
+    if nul_pos < raw.len() {
+        fail FlexError.KeyContainsNull { at: nul_pos }
+    }
+    if b.opts.share_keys {
+        if b.key_pool.get_view_str(key) is .Some(existing_addr) {
+            b.values.push(.Key(existing_addr))
+            return
+        }
+    }
+    let addr: u64 = b.buf.len()
+    b.buf.push_bytes(raw)
+    b.buf.push_byte(0u8)
+    if b.opts.share_keys {
+        let _ = b.key_pool.ensure_str(key, addr)
+    }
+    b.values.push(.Key(addr))
+}
+
+/// Pushes `Null`.
+@inline
+pub fn Builder.push_null(mut b: Builder) {
+    b.values.push(.Null)
+}
+
+/// Pushes `Bool`.
+@inline
+pub fn Builder.push_bool(mut b: Builder, v: bool) {
+    b.values.push(.Bool(v))
+}
+
+/// Pushes signed 64-bit `Int` (automatically packed to minimum `W8`/`W16`/`W32`/`W64`).
+@inline
+pub fn Builder.push_i64(mut b: Builder, v: i64) {
+    b.values.push(.Int(v))
+}
+
+/// Pushes unsigned 64-bit `UInt` (automatically packed to minimum `W8`/`W16`/`W32`/`W64`).
+@inline
+pub fn Builder.push_u64(mut b: Builder, v: u64) {
+    b.values.push(.UInt(v))
+}
+
+/// Pushes 64-bit `Float` (packed as `f32` if exact, else `f64`).
+@inline
+pub fn Builder.push_f64(mut b: Builder, v: f64) {
+    b.values.push(.Float(v))
+}
+
+/// Pushes 32-bit `Float` (always exact as `W32`).
+@inline
+pub fn Builder.push_f32(mut b: Builder, v: f32) {
+    b.values.push(.Float(v.to_f64()))
+}
+
+/// Pushes an `IndirectInt` (aligned and stored by backward reference to keep parent vector widths small).
+pub fn Builder.push_indirect_i64(mut b: Builder, v: i64) {
+    let cw: BitWidth = BitWidth.for_i64(v)
+    align_bytes(mut b.buf, cw)
+    let addr: u64 = b.buf.len()
+    write_i64_le(mut b.buf, v, cw)
+    b.values.push(.Ref { fxb_type: .IndirectInt, address: addr, child_width: cw })
+}
+
+/// Pushes an `IndirectUInt` (aligned and stored by backward reference).
+pub fn Builder.push_indirect_u64(mut b: Builder, v: u64) {
+    let cw: BitWidth = BitWidth.for_u64(v)
+    align_bytes(mut b.buf, cw)
+    let addr: u64 = b.buf.len()
+    write_u64_le(mut b.buf, v, cw)
+    b.values.push(.Ref { fxb_type: .IndirectUInt, address: addr, child_width: cw })
+}
+
+/// Pushes an `IndirectFloat` (aligned and stored by backward reference).
+pub fn Builder.push_indirect_f64(mut b: Builder, v: f64) fails { FlexError } {
+    let cw: BitWidth = BitWidth.for_f64(v)
+    align_bytes(mut b.buf, cw)
+    let addr: u64 = b.buf.len()
+    write_f64_le(mut b.buf, v, cw)?
+    b.values.push(.Ref { fxb_type: .IndirectFloat, address: addr, child_width: cw })
+}
+
+/// Stores raw bytes prefixed by their variable-width length (shared helper for `Blob` and `String`).
+priv fn Builder.store_blob_raw(mut b: Builder, xs: [u8]) -> (u64, BitWidth) {
+    let blen: u64 = xs.len()
+    let width: BitWidth = BitWidth.for_u64(blen)
+    align_bytes(mut b.buf, width)
+    write_u64_le(mut b.buf, blen, width)
+    let addr: u64 = b.buf.len()
+    b.buf.push_bytes(xs)
+    (addr, width)
+}
+
+/// Pushes a `String` (length-prefixed UTF-8 + trailing NUL), deduplicating when `share_strings` is enabled.
+pub fn Builder.push_str(mut b: Builder, s: str) {
+    if b.opts.share_strings {
+        if b.string_pool.get_view_str(s) is .Some(cached) {
+            b.values.push(.Ref { fxb_type: .String, address: cached.address, child_width: cached.child_width })
+            return
+        }
+    }
+    let (addr, width) = b.store_blob_raw(s)
+    b.buf.push_byte(0u8)
+    if b.opts.share_strings {
+        let _ = b.string_pool.ensure_str(s, CachedRef { address: addr, child_width: width })
+    }
+    b.values.push(.Ref { fxb_type: .String, address: addr, child_width: width })
+}
+
+/// Pushes a `Blob` (length-prefixed raw bytes).
+pub fn Builder.push_blob(mut b: Builder, xs: [u8]) {
+    let (addr, width) = b.store_blob_raw(xs)
+    b.values.push(.Ref { fxb_type: .Blob, address: addr, child_width: width })
+}
+
+/// Directly pushes a typed signed integer vector (`VectorInt` or fixed `VectorInt2/3/4`).
+pub fn Builder.push_i64_slice(mut b: Builder, xs: [i64]) {
+    let n: u64 = xs.len()
+    let fxb_type: FlexBufferType = typed_vec_for(.Int, n)
+    let width: BitWidth = .W8
+    for i in 0u64..n {
+        width = BitWidth.max_width(width, BitWidth.for_i64(xs[i]))
+    }
+    if !fxb_type.is_fixed_length_vector() {
+        width = BitWidth.max_width(width, BitWidth.for_u64(n))
+        align_bytes(mut b.buf, width)
+        write_u64_le(mut b.buf, n, width)
+    } else {
+        align_bytes(mut b.buf, width)
+    }
+    let addr: u64 = b.buf.len()
+    for i in 0u64..n {
+        write_i64_le(mut b.buf, xs[i], width)
+    }
+    b.values.push(.Ref { fxb_type, address: addr, child_width: width })
+}
+
+/// Directly pushes a typed unsigned integer vector (`VectorUInt` or fixed `VectorUInt2/3/4`).
+pub fn Builder.push_u64_slice(mut b: Builder, xs: [u64]) {
+    let n: u64 = xs.len()
+    let fxb_type: FlexBufferType = typed_vec_for(.UInt, n)
+    let width: BitWidth = .W8
+    for i in 0u64..n {
+        width = BitWidth.max_width(width, BitWidth.for_u64(xs[i]))
+    }
+    if !fxb_type.is_fixed_length_vector() {
+        width = BitWidth.max_width(width, BitWidth.for_u64(n))
+        align_bytes(mut b.buf, width)
+        write_u64_le(mut b.buf, n, width)
+    } else {
+        align_bytes(mut b.buf, width)
+    }
+    let addr: u64 = b.buf.len()
+    for i in 0u64..n {
+        write_u64_le(mut b.buf, xs[i], width)
+    }
+    b.values.push(.Ref { fxb_type, address: addr, child_width: width })
+}
+
+/// Directly pushes a typed floating-point vector (`VectorFloat` or fixed `VectorFloat2/3/4`).
+pub fn Builder.push_f64_slice(mut b: Builder, xs: [f64]) fails { FlexError } {
+    let n: u64 = xs.len()
+    let fxb_type: FlexBufferType = typed_vec_for(.Float, n)
+    let width: BitWidth = if n == 0u64 { .W8 } else { .W32 }
+    for i in 0u64..n {
+        width = BitWidth.max_width(width, BitWidth.for_f64(xs[i]))
+    }
+    if !fxb_type.is_fixed_length_vector() {
+        width = BitWidth.max_width(width, BitWidth.for_u64(n))
+        align_bytes(mut b.buf, width)
+        write_u64_le(mut b.buf, n, width)
+    } else {
+        align_bytes(mut b.buf, width)
+    }
+    let addr: u64 = b.buf.len()
+    for i in 0u64..n {
+        write_f64_le(mut b.buf, xs[i], width)?
+    }
+    b.values.push(.Ref { fxb_type, address: addr, child_width: width })
+}
+
+/// Directly pushes a typed 32-bit float vector (`VectorFloat` or fixed `VectorFloat2/3/4`).
+pub fn Builder.push_f32_slice(mut b: Builder, xs: [f32]) fails { FlexError } {
+    let n: u64 = xs.len()
+    let fxb_type: FlexBufferType = typed_vec_for(.Float, n)
+    let width: BitWidth = if n == 0u64 { .W8 } else { .W32 }
+    if !fxb_type.is_fixed_length_vector() {
+        width = BitWidth.max_width(width, BitWidth.for_u64(n))
+        align_bytes(mut b.buf, width)
+        write_u64_le(mut b.buf, n, width)
+    } else {
+        align_bytes(mut b.buf, width)
+    }
+    let addr: u64 = b.buf.len()
+    for i in 0u64..n {
+        write_f64_le(mut b.buf, xs[i].to_f64(), width)?
+    }
+    b.values.push(.Ref { fxb_type, address: addr, child_width: width })
+}
+
+/// Directly pushes a typed `VectorBool`.
+pub fn Builder.push_bool_slice(mut b: Builder, xs: [bool]) {
+    let n: u64 = xs.len()
+    let width: BitWidth = BitWidth.for_u64(n)
+    align_bytes(mut b.buf, width)
+    write_u64_le(mut b.buf, n, width)
+    let addr: u64 = b.buf.len()
+    for i in 0u64..n {
+        write_u64_le(mut b.buf, if xs[i] { 1u64 } else { 0u64 }, width)
+    }
+    b.values.push(.Ref { fxb_type: .VectorBool, address: addr, child_width: width })
+}
+
+// ---------------------------------------------------------------------------
+// Singleton builders (reset + push + finish root trailer)
+// ---------------------------------------------------------------------------
+
+priv fn Builder.commit_singleton(mut b: Builder) fails { FlexError } {
+    let root: StackVal = b.values[0]
+    b.values.clear()
+    store_root(mut b.buf, root)?
+    b.finished = true
+}
+
+/// Builds a complete FlexBuffer with a single `Null` root.
+pub fn Builder.build_singleton_null(mut b: Builder) fails { FlexError } {
+    b.reset()
+    b.push_null()
+    b.commit_singleton()?
+}
+
+/// Builds a complete FlexBuffer with a single `Bool` root.
+pub fn Builder.build_singleton_bool(mut b: Builder, v: bool) fails { FlexError } {
+    b.reset()
+    b.push_bool(v)
+    b.commit_singleton()?
+}
+
+/// Builds a complete FlexBuffer with a single `Int` root.
+pub fn Builder.build_singleton_i64(mut b: Builder, v: i64) fails { FlexError } {
+    b.reset()
+    b.push_i64(v)
+    b.commit_singleton()?
+}
+
+/// Builds a complete FlexBuffer with a single `UInt` root.
+pub fn Builder.build_singleton_u64(mut b: Builder, v: u64) fails { FlexError } {
+    b.reset()
+    b.push_u64(v)
+    b.commit_singleton()?
+}
+
+/// Builds a complete FlexBuffer with a single `Float` (`f64`/`f32`) root.
+pub fn Builder.build_singleton_f64(mut b: Builder, v: f64) fails { FlexError } {
+    b.reset()
+    b.push_f64(v)
+    b.commit_singleton()?
+}
+
+/// Builds a complete FlexBuffer with a single `Float` (`f32`) root.
+pub fn Builder.build_singleton_f32(mut b: Builder, v: f32) fails { FlexError } {
+    b.reset()
+    b.push_f32(v)
+    b.commit_singleton()?
+}
+
+/// Builds a complete FlexBuffer with a single `String` root.
+pub fn Builder.build_singleton_str(mut b: Builder, s: str) fails { FlexError } {
+    b.reset()
+    b.push_str(s)
+    b.commit_singleton()?
+}
+
+/// Builds a complete FlexBuffer with a single `Blob` root.
+pub fn Builder.build_singleton_blob(mut b: Builder, xs: [u8]) fails { FlexError } {
+    b.reset()
+    b.push_blob(xs)
+    b.commit_singleton()?
+}
+
+/// Builds a complete FlexBuffer with a single `IndirectInt` root.
+pub fn Builder.build_singleton_indirect_i64(mut b: Builder, v: i64) fails { FlexError } {
+    b.reset()
+    b.push_indirect_i64(v)
+    b.commit_singleton()?
+}
+
+/// Builds a complete FlexBuffer with a single `IndirectUInt` root.
+pub fn Builder.build_singleton_indirect_u64(mut b: Builder, v: u64) fails { FlexError } {
+    b.reset()
+    b.push_indirect_u64(v)
+    b.commit_singleton()?
+}
+
+/// Builds a complete FlexBuffer with a single `IndirectFloat` root.
+pub fn Builder.build_singleton_indirect_f64(mut b: Builder, v: f64) fails { FlexError } {
+    b.reset()
+    b.push_indirect_f64(v)?
+    b.commit_singleton()?
+}
+
+// ---------------------------------------------------------------------------
+// Container building: start_vector / end_vector / start_map / end_map
+// ---------------------------------------------------------------------------
+
+/// Starts a vector container. If no container is currently open, resets the builder and makes
+/// this vector the root.
+pub fn Builder.start_vector(mut b: Builder) {
+    if b.frames.is_empty() {
+        b.reset()
+        b.frames.push(ContainerFrame { is_map: false, start: 0u64, is_root: true })
+    } else {
+        b.frames.push(ContainerFrame { is_map: false, start: b.values.len(), is_root: false })
+    }
+}
+
+/// Starts a map container. If no container is currently open, resets the builder and makes
+/// this map the root.
+pub fn Builder.start_map(mut b: Builder) {
+    if b.frames.is_empty() {
+        b.reset()
+        b.frames.push(ContainerFrame { is_map: true, start: 0u64, is_root: true })
+    } else {
+        b.frames.push(ContainerFrame { is_map: true, start: b.values.len(), is_root: false })
+    }
+}
+
+/// Commits the innermost vector to the buffer (auto-promoting homogeneous vectors to typed or
+/// fixed-length vectors). If it is the root vector, writes the root trailer.
+pub fn Builder.end_vector(mut b: Builder) fails { FlexError } {
+    let frame: ContainerFrame = match b.frames.try_pop() {
+        .Some(f) => f,
+        .None => fail FlexError.InvalidBuilderState { code: 4u8 },
+    }
+    if frame.is_map {
+        fail FlexError.InvalidBuilderState { code: 5u8 }
+    }
+    let split: u64 = frame.start
+    let total: u64 = b.values.len()
+    let elems: [StackVal] = b.values.view_of()[split..total]
+    let fxb_type: FlexBufferType = find_vector_type(elems)
+    let is_fixed: bool = fxb_type.is_fixed_length_vector()
+    let prefix_len: u64 = if is_fixed { 0u64 } else { 1u64 }
+
+    let width: BitWidth = .W8
+    if !is_fixed {
+        width = BitWidth.max_width(width, BitWidth.for_u64(elems.len()))
+    }
+    let vec_start: u64 = b.buf.len()
+    for i in 0u64..elems.len() {
+        width = BitWidth.max_width(width, elems[i].width_in_vector(vec_start, i + prefix_len))
+    }
+
+    align_bytes(mut b.buf, width)
+    if !is_fixed {
+        write_u64_le(mut b.buf, elems.len(), width)
+    }
+    let addr: u64 = b.buf.len()
+    for i in 0u64..elems.len() {
+        store_stack_val(mut b.buf, elems[i], width)?
+    }
+    if fxb_type.is_heterogeneous() {
+        for i in 0u64..elems.len() {
+            b.buf.push_byte(elems[i].packed_type(width))
+        }
+    }
+
+    b.values.truncate(split)
+    let result: StackVal = .Ref { fxb_type, address: addr, child_width: width }
+    if frame.is_root {
+        store_root(mut b.buf, result)?
+        b.finished = true
+    } else {
+        b.values.push(result)
+    }
+}
+
+/// Emits (or reuses from `key_vec_pool`) the sorted `VectorKey` table for `pairs`.
+priv fn Builder.emit_map_keys(mut b: Builder, pairs: [KeyValPair]) -> StackVal fails { FlexError } {
+    let n: u64 = pairs.len()
+    if b.opts.share_key_vectors {
+        b.key_vec_scratch.clear()
+        let snap: [u8] = b.buf.view_of()
+        for i in 0u64..n {
+            let ks: [u8] = key_slice_in_buf(snap, pairs[i].key_addr)
+            b.key_vec_scratch.push_bytes(ks)
+            b.key_vec_scratch.push_byte(0u8)
+        }
+        if b.key_vec_pool.index_of_slice_opt(b.key_vec_scratch.view_of()) is .Some(eidx) {
+            let cached: CachedRef = b.key_vec_pool.values_view()[eidx]
+            return .Ref { fxb_type: .VectorKey, address: cached.address, child_width: cached.child_width }
+        }
+    }
+
+    let width: BitWidth = BitWidth.for_u64(n)
+    let vec_start: u64 = b.buf.len()
+    for i in 0u64..n {
+        let kv: StackVal = .Key(pairs[i].key_addr)
+        width = BitWidth.max_width(width, kv.width_in_vector(vec_start, i + 1u64))
+    }
+    align_bytes(mut b.buf, width)
+    write_u64_le(mut b.buf, n, width)
+    let addr: u64 = b.buf.len()
+    for i in 0u64..n {
+        store_stack_val(mut b.buf, .Key(pairs[i].key_addr), width)?
+    }
+
+    if b.opts.share_key_vectors {
+        let sig_slice: [u8] = b.key_vec_scratch.view_of()
+        let sig: Vec<u8> = Vec.with_capacity_u8(sig_slice.len())
+        for i in 0u64..sig_slice.len() {
+            sig.push(sig_slice[i])
+        }
+        b.key_vec_pool.insert(move sig, CachedRef { address: addr, child_width: width })
+    }
+
+    let fxb_type: FlexBufferType = if n == 0u64 { .Vector } else { .VectorKey }
+    .Ref { fxb_type, address: addr, child_width: width }
+}
+
+/// Commits the innermost map to the buffer: sorts entries lexicographically by key bytes,
+/// rejects duplicate keys, emits the keys vector (sharing when `share_key_vectors` is set)
+/// and the map values + packed-type table. Writes the root trailer if this is the root map.
+pub fn Builder.end_map(mut b: Builder) fails { FlexError } {
+    let frame: ContainerFrame = match b.frames.try_pop() {
+        .Some(f) => f,
+        .None => fail FlexError.InvalidBuilderState { code: 6u8 },
+    }
+    if !frame.is_map {
+        fail FlexError.InvalidBuilderState { code: 7u8 }
+    }
+    let split: u64 = frame.start
+    let total: u64 = b.values.len()
+    let raw_count: u64 = total - split
+    if (raw_count & 1u64) != 0u64 {
+        fail FlexError.InvalidBuilderState { code: 8u8 }
+    }
+    let n: u64 = raw_count >> 1u64
+
+    // Extract (key, value) pairs safely without unsafe pointer casts.
+    let pairs: Vec<KeyValPair> = Vec.with_capacity<KeyValPair>(n)
+    for i in 0u64..n {
+        let k_sv: StackVal = b.values[split + i * 2u64]
+        let v_sv: StackVal = b.values[split + i * 2u64 + 1u64]
+        match k_sv {
+            .Key(kaddr) => pairs.push(KeyValPair { key_addr: kaddr, val: v_sv }),
+            _ => fail FlexError.InvalidBuilderState { code: 9u8 },
+        }
+    }
+
+    // Sort pairs lexicographically by key bytes.
+    if n > 1u64 {
+        let buf_snap: [u8] = b.buf.view_of()
+        pairs.sort_by { a, c =>
+            let ka: [u8] = key_slice_in_buf(buf_snap, a.key_addr)
+            let kc: [u8] = key_slice_in_buf(buf_snap, c.key_addr)
+            std.bytes.cmp(ka, kc)
+        }
+        // Reject duplicate keys cleanly.
+        for i in 1u64..n {
+            let kprev: [u8] = key_slice_in_buf(buf_snap, pairs[i - 1u64].key_addr)
+            let kcur: [u8] = key_slice_in_buf(buf_snap, pairs[i].key_addr)
+            if std.bytes.eq(kprev, kcur) {
+                fail FlexError.DuplicateMapKey
+            }
+        }
+    }
+
+    // Emit keys vector first (or reuse from pool).
+    let keys_vec: StackVal = b.emit_map_keys(pairs.view_of())?
+
+    // Compute map values width across keys_offset, length, and all value slots (prefix = 3).
+    let map_start: u64 = b.buf.len()
+    let width: BitWidth = .W8
+    width = BitWidth.max_width(width, keys_vec.width_in_vector(map_start, 0u64))
+    width = BitWidth.max_width(width, BitWidth.for_u64(n))
+    for i in 0u64..n {
+        width = BitWidth.max_width(width, pairs[i].val.width_in_vector(map_start, i + 3u64))
+    }
+
+    // Write Map prefix: [keys_offset, keys_byte_width, length].
+    align_bytes(mut b.buf, width)
+    store_stack_val(mut b.buf, keys_vec, width)?
+    write_u64_le(mut b.buf, keys_vec.width_or_child_width().n_bytes(), width)
+    write_u64_le(mut b.buf, n, width)
+
+    // Write sorted values and packed types table.
+    let addr: u64 = b.buf.len()
+    for i in 0u64..n {
+        store_stack_val(mut b.buf, pairs[i].val, width)?
+    }
+    for i in 0u64..n {
+        b.buf.push_byte(pairs[i].val.packed_type(width))
+    }
+
+    b.values.truncate(split)
+    let result: StackVal = .Ref { fxb_type: .Map, address: addr, child_width: width }
+    if frame.is_root {
+        store_root(mut b.buf, result)?
+        b.finished = true
+    } else {
+        b.values.push(result)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic keyed map entry helpers (`map_*`)
+// ---------------------------------------------------------------------------
+
+/// Pushes `(key, Null)` into the current map.
+pub fn Builder.map_null(mut b: Builder, key: str) fails { FlexError } {
+    b.push_key(key)?
+    b.push_null()
+}
+
+/// Pushes `(key, Bool)` into the current map.
+pub fn Builder.map_bool(mut b: Builder, key: str, v: bool) fails { FlexError } {
+    b.push_key(key)?
+    b.push_bool(v)
+}
+
+/// Pushes `(key, Int)` into the current map.
+pub fn Builder.map_i64(mut b: Builder, key: str, v: i64) fails { FlexError } {
+    b.push_key(key)?
+    b.push_i64(v)
+}
+
+/// Pushes `(key, UInt)` into the current map.
+pub fn Builder.map_u64(mut b: Builder, key: str, v: u64) fails { FlexError } {
+    b.push_key(key)?
+    b.push_u64(v)
+}
+
+/// Pushes `(key, Float)` (`f64`) into the current map.
+pub fn Builder.map_f64(mut b: Builder, key: str, v: f64) fails { FlexError } {
+    b.push_key(key)?
+    b.push_f64(v)
+}
+
+/// Pushes `(key, Float)` (`f32`) into the current map.
+pub fn Builder.map_f32(mut b: Builder, key: str, v: f32) fails { FlexError } {
+    b.push_key(key)?
+    b.push_f32(v)
+}
+
+/// Pushes `(key, String)` into the current map.
+pub fn Builder.map_str(mut b: Builder, key: str, s: str) fails { FlexError } {
+    b.push_key(key)?
+    b.push_str(s)
+}
+
+/// Pushes `(key, Blob)` into the current map.
+pub fn Builder.map_blob(mut b: Builder, key: str, xs: [u8]) fails { FlexError } {
+    b.push_key(key)?
+    b.push_blob(xs)
+}
+
+/// Pushes `(key, IndirectInt)` into the current map.
+pub fn Builder.map_indirect_i64(mut b: Builder, key: str, v: i64) fails { FlexError } {
+    b.push_key(key)?
+    b.push_indirect_i64(v)
+}
+
+/// Pushes `(key, IndirectUInt)` into the current map.
+pub fn Builder.map_indirect_u64(mut b: Builder, key: str, v: u64) fails { FlexError } {
+    b.push_key(key)?
+    b.push_indirect_u64(v)
+}
+
+/// Pushes `(key, IndirectFloat)` into the current map.
+pub fn Builder.map_indirect_f64(mut b: Builder, key: str, v: f64) fails { FlexError } {
+    b.push_key(key)?
+    b.push_indirect_f64(v)?
+}
+
+/// Pushes `(key, typed VectorInt)` into the current map.
+pub fn Builder.map_i64_slice(mut b: Builder, key: str, xs: [i64]) fails { FlexError } {
+    b.push_key(key)?
+    b.push_i64_slice(xs)
+}
+
+/// Pushes `(key, typed VectorUInt)` into the current map.
+pub fn Builder.map_u64_slice(mut b: Builder, key: str, xs: [u64]) fails { FlexError } {
+    b.push_key(key)?
+    b.push_u64_slice(xs)
+}
+
+/// Pushes `(key, typed VectorFloat)` into the current map.
+pub fn Builder.map_f64_slice(mut b: Builder, key: str, xs: [f64]) fails { FlexError } {
+    b.push_key(key)?
+    b.push_f64_slice(xs)?
+}
+
+/// Pushes `(key, typed VectorBool)` into the current map.
+pub fn Builder.map_bool_slice(mut b: Builder, key: str, xs: [bool]) fails { FlexError } {
+    b.push_key(key)?
+    b.push_bool_slice(xs)
+}
+
+/// Starts a nested vector stored under `key` in the current map.
+pub fn Builder.map_start_vector(mut b: Builder, key: str) fails { FlexError } {
+    if b.frames.is_empty() || !b.frames[b.frames.len() - 1u64].is_map {
+        fail FlexError.InvalidBuilderState { code: 10u8 }
+    }
+    b.push_key(key)?
+    b.start_vector()
+}
+
+/// Starts a nested map stored under `key` in the current map.
+pub fn Builder.map_start_map(mut b: Builder, key: str) fails { FlexError } {
+    if b.frames.is_empty() || !b.frames[b.frames.len() - 1u64].is_map {
+        fail FlexError.InvalidBuilderState { code: 11u8 }
+    }
+    b.push_key(key)?
+    b.start_map()
+}
+
+// ---------------------------------------------------------------------------
+// Scoped closure helpers (automatic balanced start/end)
+// ---------------------------------------------------------------------------
+
+/// Builds a vector (root or nested) using `body`, automatically closing it with `end_vector`.
+pub fn Builder.vector(mut b: Builder, body: (mut Builder) -> () fails E) fails { FlexError, E } {
+    b.start_vector()
+    body(mut b)?
+    b.end_vector()?
+}
+
+/// Builds a map (root or nested) using `body`, automatically closing it with `end_map`.
+pub fn Builder.map(mut b: Builder, body: (mut Builder) -> () fails E) fails { FlexError, E } {
+    b.start_map()
+    body(mut b)?
+    b.end_map()?
+}
+
+/// Builds a nested vector under `key` inside the current map using `body`.
+pub fn Builder.map_vector(mut b: Builder, key: str, body: (mut Builder) -> () fails E) fails { FlexError, E } {
+    b.map_start_vector(key)?
+    body(mut b)?
+    b.end_vector()?
+}
+
+/// Builds a nested map under `key` inside the current map using `body`.
+pub fn Builder.map_map(mut b: Builder, key: str, body: (mut Builder) -> () fails E) fails { FlexError, E } {
+    b.map_start_map(key)?
+    body(mut b)?
+    b.end_map()?
+}

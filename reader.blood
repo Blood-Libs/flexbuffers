@@ -1,0 +1,770 @@
+/// Zero-copy, zero-allocation random-access FlexBuffers reader:
+/// `Reader`, `VectorReader`, `MapReader` (O(log N) binary search directly on wire bytes),
+/// `get_root`, and bounded recursive `validate_buffer`.
+///
+/// Every reader handle is `@derive(Copy)` and operates directly over a borrowed `[u8]` slice
+/// without parsing, copying, or heap-allocating the document tree.
+namespace flexbuffers
+
+// ---------------------------------------------------------------------------
+// Reader — lightweight @derive(Copy) zero-copy value handle
+// ---------------------------------------------------------------------------
+
+/// Zero-copy random-access handle pointing to a single value inside a FlexBuffers `[u8]` buffer.
+///
+/// Copying a `Reader` copies only the slice view and metadata (zero heap allocations).
+@derive(Copy)
+pub struct Reader {
+    priv buf: [u8],
+    priv offset: u64,
+    priv width: BitWidth,
+    priv fxb_type: FlexBufferType,
+    priv indirect: bool,
+}
+
+/// Constructs a `Reader` from a slot at `addr` with unpacked `(fxb_type, width)` and `parent_width`,
+/// dereferencing relative offsets (including `IndirectInt`/`IndirectUInt`/`IndirectFloat`).
+priv fn Reader.from_slot(
+    buf: [u8],
+    addr: u64,
+    fxb_type: FlexBufferType,
+    width: BitWidth,
+    parent_width: BitWidth,
+) -> Reader fails { FlexError } {
+    let pw_bytes: u64 = parent_width.n_bytes()
+    check_bounds(buf, addr, pw_bytes)?
+    if fxb_type.is_reference() {
+        let target: u64 = deref_offset(buf, addr, parent_width)?
+        match fxb_type.to_direct() {
+            .Some(direct) => {
+                check_bounds(buf, target, width.n_bytes())?
+                Reader { buf, offset: target, width, fxb_type: direct, indirect: true }
+            },
+            .None => Reader { buf, offset: target, width, fxb_type, indirect: false },
+        }
+    } else {
+        let w_bytes: u64 = width.n_bytes()
+        if w_bytes > pw_bytes {
+            fail FlexError.OutOfBounds { at: addr }
+        }
+        check_bounds(buf, addr, w_bytes)?
+        Reader { buf, offset: addr, width, fxb_type, indirect: false }
+    }
+}
+
+/// Parses the FlexBuffers root handle from `buf` by reading its 2-byte trailer
+/// `(root_packed_type, root_byte_width)` and validating alignment and bounds.
+/// Performs zero heap allocations.
+@inline
+pub fn get_root(buf: [u8]) -> Reader fails { FlexError } {
+    let n: u64 = buf.len()
+    if n < 3u64 {
+        fail FlexError.OutOfBounds { at: n }
+    }
+    let raw_w: u8 = buf[n - 1u64]
+    let root_width: BitWidth = match BitWidth.from_nbytes(raw_w.to_u64()) {
+        .Some(w) => w,
+        .None => fail FlexError.InvalidRootWidth { width: raw_w },
+    }
+    let (fxb_type, width) = unpack_type(buf[n - 2u64])?
+    let rw_bytes: u64 = root_width.n_bytes()
+    let root_addr: u64 = checked_sub_u64(n - 2u64, rw_bytes)?
+    if (root_addr % rw_bytes) != 0u64 {
+        fail FlexError.AlignmentError { offset: root_addr, align: rw_bytes }
+    }
+    Reader.from_slot(buf, root_addr, fxb_type, width, root_width)?
+}
+
+/// Static alias for [[get_root]].
+@inline
+pub fn Reader.get_root(buf: [u8]) -> Reader fails { FlexError } {
+    get_root(buf)?
+}
+
+// ---------------------------------------------------------------------------
+// Reader metadata & inspection
+// ---------------------------------------------------------------------------
+
+/// Returns the resolved `FlexBufferType` of `r` (indirect scalars resolve to `Int`/`UInt`/`Float`).
+@inline
+pub fn Reader.flexbuffer_type(r: Reader) -> FlexBufferType {
+    r.fxb_type
+}
+
+/// Returns the `BitWidth` of `r`'s value (or element/length width for containers/strings/blobs).
+@inline
+pub fn Reader.bitwidth(r: Reader) -> BitWidth {
+    r.width
+}
+
+/// Returns the byte offset of `r` inside its underlying buffer.
+@inline
+pub fn Reader.offset(r: Reader) -> u64 {
+    r.offset
+}
+
+/// True iff `r` was dereferenced from an `IndirectInt`, `IndirectUInt`, or `IndirectFloat` slot.
+@inline
+pub fn Reader.was_indirect(r: Reader) -> bool {
+    r.indirect
+}
+
+/// Returns the borrowed underlying buffer slice.
+@inline
+pub fn Reader.buffer(r: Reader) -> [u8] {
+    r.buf
+}
+
+/// True iff `r` holds `FlexBufferType.Null`.
+@inline
+pub fn Reader.is_null(r: Reader) -> bool {
+    r.fxb_type == .Null
+}
+
+/// Returns the element or byte length of `r` (for vectors, maps, strings, and blobs),
+/// or `0` for scalars without a length slot.
+pub fn Reader.length(r: Reader) -> u64 fails { FlexError } {
+    match r.fxb_type.fixed_length_vector_length() {
+        .Some(k) => k,
+        .None => {
+            if r.fxb_type.has_length_slot() {
+                let len_addr: u64 = checked_sub_u64(r.offset, r.width.n_bytes())?
+                read_u64_le(r.buf, len_addr, r.width)?
+            } else {
+                0u64
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict typed getters (`get_*`, zero heap allocations on slice/scalar paths)
+// ---------------------------------------------------------------------------
+
+/// Verifies that `r` is `Null`.
+@inline
+pub fn Reader.get_null(r: Reader) fails { FlexError } {
+    if r.fxb_type != .Null {
+        fail FlexError.UnexpectedType { expected: .Null, actual: r.fxb_type }
+    }
+}
+
+/// Strictly reads a `Bool` value (fails `UnexpectedType` for other types).
+@inline
+pub fn Reader.get_bool(r: Reader) -> bool fails { FlexError } {
+    if r.fxb_type != .Bool {
+        fail FlexError.UnexpectedType { expected: .Bool, actual: r.fxb_type }
+    }
+    read_u64_le(r.buf, r.offset, r.width)? != 0u64
+}
+
+/// Strictly reads a signed `Int` (including dereferenced `IndirectInt`) as `i64`.
+@inline
+pub fn Reader.get_i64(r: Reader) -> i64 fails { FlexError } {
+    if r.fxb_type != .Int {
+        fail FlexError.UnexpectedType { expected: .Int, actual: r.fxb_type }
+    }
+    read_i64_le(r.buf, r.offset, r.width)?
+}
+
+/// Strictly reads an unsigned `UInt` (including dereferenced `IndirectUInt`) as `u64`.
+@inline
+pub fn Reader.get_u64(r: Reader) -> u64 fails { FlexError } {
+    if r.fxb_type != .UInt {
+        fail FlexError.UnexpectedType { expected: .UInt, actual: r.fxb_type }
+    }
+    read_u64_le(r.buf, r.offset, r.width)?
+}
+
+/// Strictly reads a `Float` (including dereferenced `IndirectFloat`, widening `f32` to `f64`).
+@inline
+pub fn Reader.get_f64(r: Reader) -> f64 fails { FlexError } {
+    if r.fxb_type != .Float {
+        fail FlexError.UnexpectedType { expected: .Float, actual: r.fxb_type }
+    }
+    read_f64_le(r.buf, r.offset, r.width)?
+}
+
+/// Strictly reads a `Float` and converts it to `f32`.
+@inline
+pub fn Reader.get_f32(r: Reader) -> f32 fails { FlexError } {
+    r.get_f64()?.to_f32()
+}
+
+/// Zero-copy validated UTF-8 slice for a `String` value, verifying its variable-width
+/// length prefix, bounds, trailing `0x00` NUL terminator, and UTF-8 well-formedness.
+pub fn Reader.get_str_slice(r: Reader) -> [u8] fails { FlexError } {
+    if r.fxb_type != .String {
+        fail FlexError.UnexpectedType { expected: .String, actual: r.fxb_type }
+    }
+    let len_addr: u64 = checked_sub_u64(r.offset, r.width.n_bytes())?
+    let slen: u64 = read_u64_le(r.buf, len_addr, r.width)?
+    let end: u64 = checked_add_u64(r.offset, slen)?
+    if end >= r.buf.len() {
+        fail FlexError.OutOfBounds { at: r.offset }
+    }
+    if r.buf[end] != 0u8 {
+        fail FlexError.MissingNullTerminator { at: end }
+    }
+    if !std.bytes.is_valid_utf8_range(r.buf, r.offset, end) {
+        fail FlexError.InvalidUtf8 { at: r.offset }
+    }
+    r.buf[r.offset..end]
+}
+
+/// Reads a `String` value into an owned `str` (validates length prefix, NUL terminator, and UTF-8).
+pub fn Reader.get_str(r: Reader) -> str fails { FlexError } {
+    let slice: [u8] = r.get_str_slice()?
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { at } => fail FlexError.InvalidUtf8 { at: r.offset + at } }
+}
+
+/// Zero-copy validated UTF-8 slice for a NUL-terminated `Key` value.
+pub fn Reader.get_key_slice(r: Reader) -> [u8] fails { FlexError } {
+    if r.fxb_type != .Key {
+        fail FlexError.UnexpectedType { expected: .Key, actual: r.fxb_type }
+    }
+    let n: u64 = r.buf.len()
+    if r.offset >= n {
+        fail FlexError.OutOfBounds { at: r.offset }
+    }
+    let nul: u64 = std.bytes.find_byte(r.buf, r.offset, n, 0u8)
+    if nul >= n {
+        fail FlexError.MissingNullTerminator { at: r.offset }
+    }
+    if !std.bytes.is_valid_utf8_range(r.buf, r.offset, nul) {
+        fail FlexError.InvalidUtf8 { at: r.offset }
+    }
+    r.buf[r.offset..nul]
+}
+
+/// Reads a NUL-terminated `Key` value into an owned `str`.
+pub fn Reader.get_key(r: Reader) -> str fails { FlexError } {
+    let slice: [u8] = r.get_key_slice()?
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { at } => fail FlexError.InvalidUtf8 { at: r.offset + at } }
+}
+
+/// Zero-copy raw byte slice for a `Blob` value, verifying its length prefix and bounds.
+pub fn Reader.get_blob_slice(r: Reader) -> [u8] fails { FlexError } {
+    if r.fxb_type != .Blob {
+        fail FlexError.UnexpectedType { expected: .Blob, actual: r.fxb_type }
+    }
+    let len_addr: u64 = checked_sub_u64(r.offset, r.width.n_bytes())?
+    let blen: u64 = read_u64_le(r.buf, len_addr, r.width)?
+    check_bounds(r.buf, r.offset, blen)?
+    let end: u64 = r.offset + blen
+    r.buf[r.offset..end]
+}
+
+/// Reads a `Blob` value into an owned `Vec<u8>`.
+pub fn Reader.get_blob(r: Reader) -> Vec<u8> fails { FlexError } {
+    let slice: [u8] = r.get_blob_slice()?
+    let out: Vec<u8> = Vec.with_capacity_u8(slice.len())
+    for i in 0u64..slice.len() {
+        out.push(slice[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic zero-allocation typed accessors (`as_*`)
+// ---------------------------------------------------------------------------
+
+/// Verifies `r` is `Null` (zero heap allocations).
+@inline
+pub fn Reader.as_null(r: Reader) fails { FlexError } {
+    r.get_null()?
+}
+
+/// Reads `r` as `bool` (zero heap allocations).
+@inline
+pub fn Reader.as_bool(r: Reader) -> bool fails { FlexError } {
+    r.get_bool()?
+}
+
+/// Reads `r` as `i64` (accepts `Int`, `IndirectInt`, and `UInt`/`IndirectUInt` `<= i64.MAX`; zero allocs).
+@inline
+pub fn Reader.as_i64(r: Reader) -> i64 fails { FlexError } {
+    match r.fxb_type {
+        .Int => read_i64_le(r.buf, r.offset, r.width)?,
+        .UInt => {
+            let u: u64 = read_u64_le(r.buf, r.offset, r.width)?
+            if u > std.i64.MAX.to_u64() {
+                fail FlexError.Overflow
+            }
+            u.to_i64()
+        },
+        _ => fail FlexError.UnexpectedType { expected: .Int, actual: r.fxb_type },
+    }
+}
+
+/// Reads `r` as `u64` (accepts `UInt`, `IndirectUInt`, and non-negative `Int`/`IndirectInt`; zero allocs).
+@inline
+pub fn Reader.as_u64(r: Reader) -> u64 fails { FlexError } {
+    match r.fxb_type {
+        .UInt => read_u64_le(r.buf, r.offset, r.width)?,
+        .Int => {
+            let v: i64 = read_i64_le(r.buf, r.offset, r.width)?
+            if v < 0i64 {
+                fail FlexError.Overflow
+            }
+            v.to_u64()
+        },
+        _ => fail FlexError.UnexpectedType { expected: .UInt, actual: r.fxb_type },
+    }
+}
+
+/// Reads `r` as `f64` (accepts `Float`/`IndirectFloat` in `f32` or `f64`, plus `Int`/`UInt`; zero allocs).
+@inline
+pub fn Reader.as_f64(r: Reader) -> f64 fails { FlexError } {
+    match r.fxb_type {
+        .Float => read_f64_le(r.buf, r.offset, r.width)?,
+        .Int => read_i64_le(r.buf, r.offset, r.width)?.to_f64(),
+        .UInt => read_u64_le(r.buf, r.offset, r.width)?.to_f64(),
+        _ => fail FlexError.UnexpectedType { expected: .Float, actual: r.fxb_type },
+    }
+}
+
+/// Reads `r` as zero-copy validated UTF-8 `[u8]` for `String` (checking length prefix & NUL terminator)
+/// or `Key` (checking NUL terminator). Zero heap allocations.
+@inline
+pub fn Reader.as_str_slice(r: Reader) -> [u8] fails { FlexError } {
+    match r.fxb_type {
+        .String => r.get_str_slice()?,
+        .Key => r.get_key_slice()?,
+        _ => fail FlexError.UnexpectedType { expected: .String, actual: r.fxb_type },
+    }
+}
+
+/// Reads `r` as an owned UTF-8 `str` for `String` or `Key`.
+pub fn Reader.as_str(r: Reader) -> str fails { FlexError } {
+    let slice: [u8] = r.as_str_slice()?
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { at } => fail FlexError.InvalidUtf8 { at: r.offset + at } }
+}
+
+/// Zero-copy validated UTF-8 slice for a NUL-terminated `Key`.
+@inline
+pub fn Reader.as_key_slice(r: Reader) -> [u8] fails { FlexError } {
+    r.get_key_slice()?
+}
+
+/// Zero-copy byte slice for a `Blob`.
+@inline
+pub fn Reader.as_blob_slice(r: Reader) -> [u8] fails { FlexError } {
+    r.get_blob_slice()?
+}
+
+// ---------------------------------------------------------------------------
+// VectorReader — O(1) random-access over heterogeneous, typed, and fixed vectors
+// ---------------------------------------------------------------------------
+
+/// Zero-copy `@derive(Copy)` random-access reader for any FlexBuffers vector type
+/// (heterogeneous `Vector`, typed `VectorInt`/`UInt`/`Float`/`Bool`/`Key`/`StringDeprecated`,
+/// fixed-length `Vector{Int,UInt,Float}{2,3,4}`, or the values side of a `Map`).
+@derive(Copy)
+pub struct VectorReader {
+    priv reader: Reader,
+    priv length: u64,
+}
+
+/// Opens `r` as a `VectorReader`, validating length prefix and element/type table bounds upfront.
+pub fn Reader.get_vector(r: Reader) -> VectorReader fails { FlexError } {
+    if !r.fxb_type.is_vector() {
+        fail FlexError.CannotIndexAsVector { actual: r.fxb_type }
+    }
+    let vlen: u64 = match r.fxb_type.fixed_length_vector_length() {
+        .Some(k) => k,
+        .None => {
+            let len_addr: u64 = checked_sub_u64(r.offset, r.width.n_bytes())?
+            read_u64_le(r.buf, len_addr, r.width)?
+        },
+    }
+    let elem_bytes: u64 = checked_mul_u64(vlen, r.width.n_bytes())?
+    let data_end: u64 = checked_add_u64(r.offset, elem_bytes)?
+    if data_end > r.buf.len() {
+        fail FlexError.OutOfBounds { at: r.offset }
+    }
+    if r.fxb_type.is_heterogeneous() {
+        let types_end: u64 = checked_add_u64(data_end, vlen)?
+        if types_end > r.buf.len() {
+            fail FlexError.OutOfBounds { at: data_end }
+        }
+    }
+    VectorReader { reader: r, length: vlen }
+}
+
+/// Alias for [[Reader.get_vector]].
+@inline
+pub fn Reader.as_vector(r: Reader) -> VectorReader fails { FlexError } {
+    r.get_vector()?
+}
+
+/// Returns the number of elements in `v`.
+@inline
+pub fn VectorReader.len(v: VectorReader) -> u64 {
+    v.length
+}
+
+/// True iff `v` contains zero elements.
+@inline
+pub fn VectorReader.is_empty(v: VectorReader) -> bool {
+    v.length == 0u64
+}
+
+/// Returns the underlying `FlexBufferType` of `v`.
+@inline
+pub fn VectorReader.flexbuffer_type(v: VectorReader) -> FlexBufferType {
+    v.reader.fxb_type
+}
+
+/// Returns the element `BitWidth` of `v`.
+@inline
+pub fn VectorReader.bitwidth(v: VectorReader) -> BitWidth {
+    v.reader.width
+}
+
+/// Returns the underlying `Reader` handle of `v`.
+@inline
+pub fn VectorReader.as_reader(v: VectorReader) -> Reader {
+    v.reader
+}
+
+/// Returns the `i`-th element of `v` in O(1) with zero heap allocations.
+pub fn VectorReader.idx(v: VectorReader, i: u64) -> Reader fails { FlexError } {
+    if i >= v.length {
+        fail FlexError.IndexOutOfBounds { index: i, len: v.length }
+    }
+    let wbytes: u64 = v.reader.width.n_bytes()
+    let data_addr: u64 = v.reader.offset + i * wbytes
+    match v.reader.fxb_type.typed_vector_type() {
+        .Some(elem_ty) => {
+            let elem_w: BitWidth = if elem_ty == .Key { .W8 } else { v.reader.width }
+            Reader.from_slot(v.reader.buf, data_addr, elem_ty, elem_w, v.reader.width)?
+        },
+        .None => {
+            let type_addr: u64 = v.reader.offset + v.length * wbytes + i
+            let (elem_ty, elem_w) = unpack_type(v.reader.buf[type_addr])?
+            Reader.from_slot(v.reader.buf, data_addr, elem_ty, elem_w, v.reader.width)?
+        },
+    }
+}
+
+/// Returns `.Some(elem)` if `i < v.len()`, or `.None` if `i >= v.len()`.
+/// Still fails on corrupt element metadata inside the buffer.
+@inline
+pub fn VectorReader.get(v: VectorReader, i: u64) -> Option<Reader> fails { FlexError } {
+    if i >= v.length {
+        return .None
+    }
+    .Some(v.idx(i)?)
+}
+
+// ---------------------------------------------------------------------------
+// MapReader — O(log N) binary-search reader directly over wire bytes
+// ---------------------------------------------------------------------------
+
+/// Zero-copy `@derive(Copy)` random-access reader for a FlexBuffers `Map`.
+///
+/// Supports O(log N) key lookup directly against the sorted wire key vector with zero heap allocations.
+@derive(Copy)
+pub struct MapReader {
+    priv buf: [u8],
+    priv values_address: u64,
+    priv keys_address: u64,
+    priv values_width: BitWidth,
+    priv keys_width: BitWidth,
+    priv length: u64,
+}
+
+/// Opens `r` as a `MapReader`, validating prefix slots, keys-vector width/length consistency,
+/// and keys/values/types table bounds upfront with zero heap allocations.
+pub fn Reader.get_map(r: Reader) -> MapReader fails { FlexError } {
+    if r.fxb_type != .Map {
+        fail FlexError.UnexpectedType { expected: .Map, actual: r.fxb_type }
+    }
+    let wbytes: u64 = r.width.n_bytes()
+    let prefix_bytes: u64 = 3u64 * wbytes
+    let keys_off_addr: u64 = checked_sub_u64(r.offset, prefix_bytes)?
+    let keys_width_addr: u64 = keys_off_addr + wbytes
+    let len_addr: u64 = keys_off_addr + 2u64 * wbytes
+
+    let keys_addr: u64 = deref_offset(r.buf, keys_off_addr, r.width)?
+    let raw_kw: u64 = read_u64_le(r.buf, keys_width_addr, r.width)?
+    let keys_width: BitWidth = match BitWidth.from_nbytes(raw_kw) {
+        .Some(w) => w,
+        .None => fail FlexError.InvalidMapKeysVectorWidth { width: raw_kw },
+    }
+    let map_len: u64 = read_u64_le(r.buf, len_addr, r.width)?
+
+    // Validate the keys vector's own length prefix equals the map's length.
+    let klen_addr: u64 = checked_sub_u64(keys_addr, keys_width.n_bytes())?
+    let keys_len: u64 = read_u64_le(r.buf, klen_addr, keys_width)?
+    if keys_len != map_len {
+        fail FlexError.MapLengthMismatch { keys_len, values_len: map_len }
+    }
+
+    // Validate keys offset table and values + types tables lie inside `r.buf`.
+    let keys_bytes: u64 = checked_mul_u64(map_len, keys_width.n_bytes())?
+    check_bounds(r.buf, keys_addr, keys_bytes)?
+
+    let vals_bytes: u64 = checked_mul_u64(map_len, wbytes)?
+    let types_start: u64 = checked_add_u64(r.offset, vals_bytes)?
+    let types_end: u64 = checked_add_u64(types_start, map_len)?
+    if types_end > r.buf.len() {
+        fail FlexError.OutOfBounds { at: r.offset }
+    }
+
+    MapReader {
+        buf: r.buf,
+        values_address: r.offset,
+        keys_address: keys_addr,
+        values_width: r.width,
+        keys_width,
+        length: map_len,
+    }
+}
+
+/// Alias for [[Reader.get_map]].
+@inline
+pub fn Reader.as_map(r: Reader) -> MapReader fails { FlexError } {
+    r.get_map()?
+}
+
+/// Returns the number of key/value entries in `m`.
+@inline
+pub fn MapReader.len(m: MapReader) -> u64 {
+    m.length
+}
+
+/// True iff `m` has zero entries.
+@inline
+pub fn MapReader.is_empty(m: MapReader) -> bool {
+    m.length == 0u64
+}
+
+/// Returns the `BitWidth` of the map's values vector.
+@inline
+pub fn MapReader.values_bitwidth(m: MapReader) -> BitWidth {
+    m.values_width
+}
+
+/// Returns the `BitWidth` of the map's keys vector.
+@inline
+pub fn MapReader.keys_bitwidth(m: MapReader) -> BitWidth {
+    m.keys_width
+}
+
+/// Returns a zero-copy `VectorReader` over `m`'s sorted keys.
+@inline
+pub fn MapReader.keys_vector(m: MapReader) -> VectorReader {
+    VectorReader {
+        reader: Reader {
+            buf: m.buf,
+            offset: m.keys_address,
+            width: m.keys_width,
+            fxb_type: .VectorKey,
+            indirect: false,
+        },
+        length: m.length,
+    }
+}
+
+/// Returns the `i`-th key of `m` as a zero-copy validated UTF-8 `[u8]` slice.
+pub fn MapReader.key_at(m: MapReader, i: u64) -> [u8] fails { FlexError } {
+    if i >= m.length {
+        fail FlexError.IndexOutOfBounds { index: i, len: m.length }
+    }
+    let kw_bytes: u64 = m.keys_width.n_bytes()
+    let key_off_addr: u64 = m.keys_address + i * kw_bytes
+    let key_addr: u64 = deref_offset(m.buf, key_off_addr, m.keys_width)?
+    let n: u64 = m.buf.len()
+    if key_addr >= n {
+        fail FlexError.OutOfBounds { at: key_addr }
+    }
+    let nul: u64 = std.bytes.find_byte(m.buf, key_addr, n, 0u8)
+    if nul >= n {
+        fail FlexError.MissingNullTerminator { at: key_addr }
+    }
+    if !std.bytes.is_valid_utf8_range(m.buf, key_addr, nul) {
+        fail FlexError.InvalidUtf8 { at: key_addr }
+    }
+    m.buf[key_addr..nul]
+}
+
+/// Returns the `i`-th key of `m` as an owned `str`.
+pub fn MapReader.key_str_at(m: MapReader, i: u64) -> str fails { FlexError } {
+    let slice: [u8] = m.key_at(i)?
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { at } => fail FlexError.InvalidUtf8 { at } }
+}
+
+/// Returns the `i`-th value of `m` as a zero-copy `Reader` in O(1).
+pub fn MapReader.value_at(m: MapReader, i: u64) -> Reader fails { FlexError } {
+    if i >= m.length {
+        fail FlexError.IndexOutOfBounds { index: i, len: m.length }
+    }
+    let vw_bytes: u64 = m.values_width.n_bytes()
+    let data_addr: u64 = m.values_address + i * vw_bytes
+    let type_addr: u64 = m.values_address + m.length * vw_bytes + i
+    let (elem_ty, elem_w) = unpack_type(m.buf[type_addr])?
+    Reader.from_slot(m.buf, data_addr, elem_ty, elem_w, m.values_width)?
+}
+
+/// Locates `key` in `m` via O(log N) binary search directly in the binary buffer (0 heap allocs).
+/// Returns `.Some(index)` if found, or `.None` if absent.
+pub fn MapReader.index_key(m: MapReader, key: str) -> Option<u64> fails { FlexError } {
+    let low: u64 = 0u64
+    let high: u64 = m.length
+    let kw_bytes: u64 = m.keys_width.n_bytes()
+    let n: u64 = m.buf.len()
+    let target_bytes: [u8] = key
+    while low < high {
+        let mid: u64 = low + ((high - low) >> 1u64)
+        let key_off_addr: u64 = m.keys_address + mid * kw_bytes
+        let key_addr: u64 = deref_offset(m.buf, key_off_addr, m.keys_width)?
+        if key_addr >= n {
+            fail FlexError.OutOfBounds { at: key_addr }
+        }
+        let nul: u64 = std.bytes.find_byte(m.buf, key_addr, n, 0u8)
+        if nul >= n {
+            fail FlexError.MissingNullTerminator { at: key_addr }
+        }
+        match std.bytes.cmp(m.buf[key_addr..nul], target_bytes) {
+            .Equal => return .Some(mid),
+            .Less => low = mid + 1u64,
+            .Greater => high = mid,
+        }
+    }
+    .None
+}
+
+/// Looks up `key` in `m` in O(log N) with zero heap allocations, failing `FlexError.KeyNotFound` if absent.
+@inline
+pub fn MapReader.idx(m: MapReader, key: str) -> Reader fails { FlexError } {
+    match m.index_key(key)? {
+        .Some(i) => m.value_at(i)?,
+        .None => fail FlexError.KeyNotFound,
+    }
+}
+
+/// Looks up `key` in `m` in O(log N) with zero heap allocations, returning `.None` if absent.
+@inline
+pub fn MapReader.get(m: MapReader, key: str) -> Option<Reader> fails { FlexError } {
+    match m.index_key(key)? {
+        .Some(i) => .Some(m.value_at(i)?),
+        .None => .None,
+    }
+}
+
+/// True iff `m` contains `key` (O(log N), zero heap allocations).
+@inline
+pub fn MapReader.contains_key(m: MapReader, key: str) -> bool fails { FlexError } {
+    m.index_key(key)?.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Recursive full-buffer validator (zero heap allocations, max_depth & DAG guard)
+// ---------------------------------------------------------------------------
+
+/// Recursively validates `r` and all transitively reachable values with zero heap allocations.
+priv fn validate_node(r: Reader, depth: u64, opts: ValidateOptions, mut remaining_nodes: u64) fails { FlexError } {
+    if depth > opts.max_depth {
+        fail FlexError.MaxDepthExceeded { max_depth: opts.max_depth }
+    }
+    if remaining_nodes == 0u64 {
+        fail FlexError.NodeLimitExceeded { max_nodes: opts.max_nodes }
+    }
+    remaining_nodes -= 1u64
+
+    match r.fxb_type {
+        .Null | .Bool | .Int | .UInt => {
+            check_bounds(r.buf, r.offset, r.width.n_bytes())?
+        },
+        .Float => {
+            match r.width {
+                .W8 | .W16 => fail FlexError.InvalidFloatWidth { width: r.width },
+                .W32 | .W64 => check_bounds(r.buf, r.offset, r.width.n_bytes())?,
+            }
+        },
+        .Key => {
+            let _ = r.get_key_slice()?
+        },
+        .String => {
+            let _ = r.get_str_slice()?
+        },
+        .Blob => {
+            let _ = r.get_blob_slice()?
+        },
+        .Map => {
+            let m: MapReader = r.get_map()?
+            let prev_key: [u8] = b""
+            let has_prev: bool = false
+            for i in 0u64..m.len() {
+                let k: [u8] = m.key_at(i)?
+                if has_prev {
+                    match std.bytes.cmp(prev_key, k) {
+                        .Less => {},
+                        .Equal => fail FlexError.DuplicateMapKey,
+                        .Greater => fail FlexError.UnsortedMapKeys { index: i },
+                    }
+                }
+                prev_key = k
+                has_prev = true
+                let child: Reader = m.value_at(i)?
+                validate_node(child, depth + 1u64, opts, mut remaining_nodes)?
+            }
+        },
+        .Vector => {
+            let v: VectorReader = r.get_vector()?
+            for i in 0u64..v.len() {
+                let child: Reader = v.idx(i)?
+                validate_node(child, depth + 1u64, opts, mut remaining_nodes)?
+            }
+        },
+        .VectorFloat | .VectorFloat2 | .VectorFloat3 | .VectorFloat4 => {
+            let v: VectorReader = r.get_vector()?
+            if v.len() > 0u64 {
+                match v.bitwidth() {
+                    .W8 | .W16 => fail FlexError.InvalidFloatWidth { width: v.bitwidth() },
+                    .W32 | .W64 => {},
+                }
+            }
+        },
+        .VectorInt | .VectorInt2 | .VectorInt3 | .VectorInt4
+        | .VectorUInt | .VectorUInt2 | .VectorUInt3 | .VectorUInt4
+        | .VectorBool => {
+            // `get_vector()` already validated the length slot and contiguous element table bounds.
+            let _ = r.get_vector()?
+        },
+        .VectorKey | .VectorStringDeprecated => {
+            let v: VectorReader = r.get_vector()?
+            for i in 0u64..v.len() {
+                if remaining_nodes == 0u64 {
+                    fail FlexError.NodeLimitExceeded { max_nodes: opts.max_nodes }
+                }
+                remaining_nodes -= 1u64
+                let k: Reader = v.idx(i)?
+                let _ = k.get_key_slice()?
+            }
+        },
+        .IndirectInt | .IndirectUInt | .IndirectFloat => {
+            // Already dereferenced to direct scalar types by `Reader.from_slot`.
+            fail FlexError.InvalidPackedType { byte: pack_type(r.fxb_type, r.width) }
+        },
+    }
+}
+
+/// Completely validates a FlexBuffers buffer recursively using default limits
+/// (`max_depth = 64`, `max_nodes = 1_000_000`) with zero heap allocations.
+///
+/// Checks trailer alignment/bounds, every packed type byte, UTF-8 + NUL terminators
+/// on all reachable strings/keys, strict lexicographical sort order and uniqueness
+/// of all map keys, depth bounds, and DAG amplification budgets.
+pub fn validate_buffer(buf: [u8]) fails { FlexError } {
+    validate_buffer_with_options(buf, ValidateOptions.default())?
+}
+
+/// Completely validates a FlexBuffers buffer recursively under explicit `opts` with zero heap allocations.
+pub fn validate_buffer_with_options(buf: [u8], opts: ValidateOptions) fails { FlexError } {
+    let root: Reader = get_root(buf)?
+    let remaining: u64 = opts.max_nodes
+    validate_node(root, 0u64, opts, mut remaining)?
+}
