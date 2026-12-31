@@ -2,6 +2,14 @@
 
 All notable changes to `flexbuffers` are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Zero-`sret`, SWAR binary-search `MapReader` (`reader.blood`):** replaced per-probe `deref_offset` + `find_byte(0)` + `std.bytes.cmp` with register-only `MapReader.find_key_code` featuring hoisted `W16`/`W8` specialized binary-search loops, branchless-friendly `b0 != t0` 1-byte rejection, inline 2-byte LE loads (eliminating bounds-checked `load_u16_le` calls), and 8-byte / 4-byte SWAR `cmp_cstr_tail` (`0 traps, 0 memcpys, 0 calls`).
+- **Precomputed container metadata & single-dispatch slot decoding (`reader.blood`, `types.blood`):** cached `types_address`, `values_shift`, `keys_shift` in `MapReader` and `kind`, `elem_type`, `width_shift`, `types_address` in `VectorReader` with single-switch `Reader.get_map` and `Reader.get_vector`; added `@inline(always)` `Reader.from_packed_slot_trusted` and `from_packed_ref_slot` eliminating nested `sret(40)` copies on every map/vector lookup.
+- **Inline scalar, string, and blob accessors (`reader.blood`):** inlined `match r.fxb_type` + `match r.width` in `get_bool`, `get_i64`, `get_u64`, `get_f64`, `get_str_slice`, and `get_blob_slice` (eliminating `read_u64_le` `sret` and `Eq` calls); added 8-byte + 4-byte SWAR ASCII fast path in `is_valid_utf8_fast`; marked `BitWidth` / `FlexBufferType` wire helpers `@inline(always)`.
+- **Verification:** `blood profile flexbuffers --prove` improved from `127 proved, 71 checked (76.3% loop-proved)` to `339 proved, 38 checked (83.2% loop-proved)` with `0 CHECKED` traps in every hot reader function; VM BIR benchmark steps reduced `8.07M → 3.67M` (`2.20×` total) with bit-exact parity; 0 `unsafe`, `caps: []`, 22/22 tests passing.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

@@ -36,7 +36,7 @@ pub enum BitWidth {
 }
 
 /// Encodes `w` to its 2-bit wire discriminant (`0..=3`).
-@inline
+@inline(always)
 pub fn BitWidth.to_u8(w: BitWidth) -> u8 {
     match w {
         .W8 => 0u8,
@@ -47,7 +47,7 @@ pub fn BitWidth.to_u8(w: BitWidth) -> u8 {
 }
 
 /// Decodes a 2-bit wire discriminant (`0..=3`) into a `BitWidth`.
-@inline
+@inline(always)
 pub fn BitWidth.from_u8(b: u8) -> Option<BitWidth> {
     match b {
         0u8 => .Some(.W8),
@@ -59,7 +59,7 @@ pub fn BitWidth.from_u8(b: u8) -> Option<BitWidth> {
 }
 
 /// Returns the number of bytes represented by `w` (`1`, `2`, `4`, or `8`).
-@inline
+@inline(always)
 pub fn BitWidth.n_bytes(w: BitWidth) -> u64 {
     match w {
         .W8 => 1u64,
@@ -70,7 +70,7 @@ pub fn BitWidth.n_bytes(w: BitWidth) -> u64 {
 }
 
 /// Decodes a byte count (`1`, `2`, `4`, or `8`) into its `BitWidth`.
-@inline
+@inline(always)
 pub fn BitWidth.from_nbytes(n: u64) -> Option<BitWidth> {
     match n {
         1u64 => .Some(.W8),
@@ -168,7 +168,7 @@ pub enum FlexBufferType {
 }
 
 /// Encodes `t` to its official FlexBuffers numeric tag (`0..=26` or `36`).
-@inline
+@inline(always)
 pub fn FlexBufferType.to_u8(t: FlexBufferType) -> u8 {
     match t {
         .Null => 0u8,
@@ -203,7 +203,7 @@ pub fn FlexBufferType.to_u8(t: FlexBufferType) -> u8 {
 }
 
 /// Decodes an official FlexBuffers numeric tag (`0..=26` or `36`) into `FlexBufferType`.
-@inline
+@inline(always)
 pub fn FlexBufferType.from_u8(b: u8) -> Option<FlexBufferType> {
     match b {
         0u8 => .Some(.Null),
@@ -239,7 +239,7 @@ pub fn FlexBufferType.from_u8(b: u8) -> Option<FlexBufferType> {
 }
 
 /// True iff `t` is stored inline inside its parent slot (`Null`, `Int`, `UInt`, `Float`, `Bool`).
-@inline
+@inline(always)
 pub fn FlexBufferType.is_inline(t: FlexBufferType) -> bool {
     match t {
         .Null | .Int | .UInt | .Float | .Bool => true,
@@ -248,13 +248,13 @@ pub fn FlexBufferType.is_inline(t: FlexBufferType) -> bool {
 }
 
 /// True iff `t` is stored by backward relative byte offset.
-@inline
+@inline(always)
 pub fn FlexBufferType.is_reference(t: FlexBufferType) -> bool {
     !t.is_inline()
 }
 
 /// True iff `t` is an indirect scalar reference (`IndirectInt`, `IndirectUInt`, `IndirectFloat`).
-@inline
+@inline(always)
 pub fn FlexBufferType.is_indirect(t: FlexBufferType) -> bool {
     match t {
         .IndirectInt | .IndirectUInt | .IndirectFloat => true,
@@ -263,7 +263,7 @@ pub fn FlexBufferType.is_indirect(t: FlexBufferType) -> bool {
 }
 
 /// Maps an indirect scalar type to its direct scalar counterpart, or `.None` otherwise.
-@inline
+@inline(always)
 pub fn FlexBufferType.to_direct(t: FlexBufferType) -> Option<FlexBufferType> {
     match t {
         .IndirectInt => .Some(.Int),
@@ -274,14 +274,19 @@ pub fn FlexBufferType.to_direct(t: FlexBufferType) -> Option<FlexBufferType> {
 }
 
 /// True iff `t` is a vector-like container (`Map`, `Vector`, any typed vector, or fixed-length vector).
-@inline
+@inline(always)
 pub fn FlexBufferType.is_vector(t: FlexBufferType) -> bool {
-    let d: u8 = t.to_u8()
-    (d >= 9u8 && d <= 24u8) || t == .VectorBool
+    match t {
+        .Map | .Vector | .VectorInt | .VectorUInt | .VectorFloat | .VectorKey
+        | .VectorStringDeprecated | .VectorInt2 | .VectorUInt2 | .VectorFloat2
+        | .VectorInt3 | .VectorUInt3 | .VectorFloat3 | .VectorInt4 | .VectorUInt4
+        | .VectorFloat4 | .VectorBool => true,
+        _ => false,
+    }
 }
 
 /// Returns the constant element count for fixed-length typed vectors (`2`, `3`, or `4`), else `.None`.
-@inline
+@inline(always)
 pub fn FlexBufferType.fixed_length_vector_length(t: FlexBufferType) -> Option<u64> {
     match t {
         .VectorInt2 | .VectorUInt2 | .VectorFloat2 => .Some(2u64),
@@ -292,20 +297,20 @@ pub fn FlexBufferType.fixed_length_vector_length(t: FlexBufferType) -> Option<u6
 }
 
 /// True iff `t` is a fixed-length typed vector (`*2`, `*3`, or `*4`).
-@inline
+@inline(always)
 pub fn FlexBufferType.is_fixed_length_vector(t: FlexBufferType) -> bool {
     t.fixed_length_vector_length().is_some()
 }
 
 /// True iff the binary encoding of `t` stores a variable-width length prefix at `address - width`.
-@inline
+@inline(always)
 pub fn FlexBufferType.has_length_slot(t: FlexBufferType) -> bool {
     (!t.is_fixed_length_vector() && t.is_vector()) || t == .String || t == .Blob
 }
 
 /// If `t` is a typed or fixed-length vector, returns its uniform element `FlexBufferType`.
 /// For deprecated `VectorStringDeprecated`, returns `.Some(.Key)` per official FlatBuffers spec.
-@inline
+@inline(always)
 pub fn FlexBufferType.typed_vector_type(t: FlexBufferType) -> Option<FlexBufferType> {
     match t {
         .VectorInt | .VectorInt2 | .VectorInt3 | .VectorInt4 => .Some(.Int),
@@ -318,13 +323,13 @@ pub fn FlexBufferType.typed_vector_type(t: FlexBufferType) -> Option<FlexBufferT
 }
 
 /// True iff `t` is a typed vector (variable-length or fixed-length, excluding heterogeneous `Vector` and `Map`).
-@inline
+@inline(always)
 pub fn FlexBufferType.is_typed_vector(t: FlexBufferType) -> bool {
     t.typed_vector_type().is_some()
 }
 
 /// True iff `t` carries an explicit per-element packed-type table (`Map` or heterogeneous `Vector`).
-@inline
+@inline(always)
 pub fn FlexBufferType.is_heterogeneous(t: FlexBufferType) -> bool {
     t == .Map || t == .Vector
 }
@@ -334,17 +339,19 @@ pub fn FlexBufferType.is_heterogeneous(t: FlexBufferType) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Packs `(fxb_type, width)` into the canonical FlexBuffers packed-type byte.
-@inline
+@inline(always)
 pub fn pack_type(fxb_type: FlexBufferType, width: BitWidth) -> u8 {
     (fxb_type.to_u8() << 2u8) | width.to_u8()
 }
 
 /// Unpacks a FlexBuffers packed-type byte into `(FlexBufferType, BitWidth)`.
-@inline
+@inline(always)
 pub fn unpack_type(packed: u8) -> (FlexBufferType, BitWidth) fails { FlexError } {
-    let w: BitWidth = match BitWidth.from_u8(packed & 3u8) {
-        .Some(bw) => bw,
-        .None => fail FlexError.InvalidPackedType { byte: packed },
+    let w: BitWidth = match packed & 3u8 {
+        0u8 => .W8,
+        1u8 => .W16,
+        2u8 => .W32,
+        _ => .W64,
     }
     let t: FlexBufferType = match FlexBufferType.from_u8(packed >> 2u8) {
         .Some(ft) => ft,
@@ -358,13 +365,13 @@ pub fn unpack_type(packed: u8) -> (FlexBufferType, BitWidth) fails { FlexError }
 // ---------------------------------------------------------------------------
 
 /// Overflow-checked `u64` addition, failing with `FlexError.Overflow`.
-@inline
+@inline(always)
 pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { FlexError } {
     try { a.checked_add(b)? } catch { std.Overflow {} => fail FlexError.Overflow }
 }
 
 /// Underflow-checked `u64` subtraction, failing with `FlexError.OutOfBounds`.
-@inline
+@inline(always)
 pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { FlexError } {
     if b > a {
         fail FlexError.OutOfBounds { at: a }
@@ -373,13 +380,13 @@ pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { FlexError } {
 }
 
 /// Overflow-checked `u64` multiplication, failing with `FlexError.Overflow`.
-@inline
+@inline(always)
 pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { FlexError } {
     try { a.checked_mul(b)? } catch { std.Overflow {} => fail FlexError.Overflow }
 }
 
 /// Ensures `[addr .. addr + len)` lies completely within `buf`.
-@inline
+@inline(always)
 pub fn check_bounds(buf: [u8], addr: u64, len: u64) fails { FlexError } {
     let n: u64 = buf.len()
     if addr > n || len > n - addr {
@@ -388,43 +395,90 @@ pub fn check_bounds(buf: [u8], addr: u64, len: u64) fails { FlexError } {
 }
 
 /// Reads an unsigned little-endian integer of `width` bytes at `addr`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn read_u64_le(buf: [u8], addr: u64, width: BitWidth) -> u64 fails { FlexError } {
-    let nbytes: u64 = width.n_bytes()
-    check_bounds(buf, addr, nbytes)?
+    let n: u64 = buf.len()
     match width {
-        .W8 => buf[addr].to_u64(),
-        .W16 => std.bytes.load_u16_le(buf, addr).to_u64(),
-        .W32 => std.bytes.load_u32_le(buf, addr).to_u64(),
-        .W64 => std.bytes.load_u64_le(buf, addr),
+        .W8 => {
+            if addr >= n {
+                fail FlexError.OutOfBounds { at: addr }
+            }
+            buf[addr].to_u64()
+        },
+        .W16 => {
+            if n < 2u64 || addr > n - 2u64 {
+                fail FlexError.OutOfBounds { at: addr }
+            }
+            buf[addr].to_u64() | (buf[addr + 1u64].to_u64() << 8u64)
+        },
+        .W32 => {
+            if n < 4u64 || addr > n - 4u64 {
+                fail FlexError.OutOfBounds { at: addr }
+            }
+            std.bytes.load_u32_le(buf, addr).to_u64()
+        },
+        .W64 => {
+            if n < 8u64 || addr > n - 8u64 {
+                fail FlexError.OutOfBounds { at: addr }
+            }
+            std.bytes.load_u64_le(buf, addr)
+        },
     }
 }
 
 /// Reads a signed two's-complement little-endian integer of `width` bytes at `addr`, sign-extended to `i64`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn read_i64_le(buf: [u8], addr: u64, width: BitWidth) -> i64 fails { FlexError } {
-    let nbytes: u64 = width.n_bytes()
-    check_bounds(buf, addr, nbytes)?
+    let n: u64 = buf.len()
     match width {
-        .W8 => buf[addr].to_i8().to_i64(),
-        .W16 => std.bytes.load_u16_le(buf, addr).to_i16().to_i64(),
-        .W32 => std.bytes.load_u32_le(buf, addr).to_i32().to_i64(),
-        .W64 => std.bytes.load_u64_le(buf, addr).to_i64(),
+        .W8 => {
+            if addr >= n {
+                fail FlexError.OutOfBounds { at: addr }
+            }
+            buf[addr].to_i8().to_i64()
+        },
+        .W16 => {
+            if n < 2u64 || addr > n - 2u64 {
+                fail FlexError.OutOfBounds { at: addr }
+            }
+            let raw: u16 = buf[addr].to_u16() | (buf[addr + 1u64].to_u16() << 8u16)
+            raw.to_i16().to_i64()
+        },
+        .W32 => {
+            if n < 4u64 || addr > n - 4u64 {
+                fail FlexError.OutOfBounds { at: addr }
+            }
+            std.bytes.load_u32_le(buf, addr).to_i32().to_i64()
+        },
+        .W64 => {
+            if n < 8u64 || addr > n - 8u64 {
+                fail FlexError.OutOfBounds { at: addr }
+            }
+            std.bytes.load_u64_le(buf, addr).to_i64()
+        },
     }
 }
 
 /// Reads an IEEE-754 little-endian floating-point value (`W32` widened to `f64`, or `W64`) at `addr`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn read_f64_le(buf: [u8], addr: u64, width: BitWidth) -> f64 fails { FlexError } {
+    let n: u64 = buf.len()
     match width {
         .W8 | .W16 => fail FlexError.InvalidFloatWidth { width },
         .W32 => {
-            check_bounds(buf, addr, 4u64)?
+            if n < 4u64 || addr > n - 4u64 {
+                fail FlexError.OutOfBounds { at: addr }
+            }
             let bits: u32 = std.bytes.load_u32_le(buf, addr)
             std.f32.from_bits(bits).to_f64()
         },
         .W64 => {
-            check_bounds(buf, addr, 8u64)?
+            if n < 8u64 || addr > n - 8u64 {
+                fail FlexError.OutOfBounds { at: addr }
+            }
             let bits: u64 = std.bytes.load_u64_le(buf, addr)
             std.f64.from_bits(bits)
         },
@@ -433,21 +487,28 @@ pub fn read_f64_le(buf: [u8], addr: u64, width: BitWidth) -> f64 fails { FlexErr
 
 /// Dereferences a FlexBuffers backward relative offset stored at `addr` with width `width`.
 /// Computes `addr - offset`, failing `FlexError.OutOfBounds` if `addr` or `target` is invalid.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn deref_offset(buf: [u8], addr: u64, width: BitWidth) -> u64 fails { FlexError } {
     let off: u64 = read_u64_le(buf, addr, width)?
-    checked_sub_u64(addr, off)?
+    if off > addr {
+        fail FlexError.OutOfBounds { at: addr }
+    }
+    addr - off
 }
 
 /// Appends `0u8` padding bytes to `out` until `out.len()` is a multiple of `width.n_bytes()`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn align_bytes(mut out: std.bytes.Bytes, width: BitWidth) {
     let bytes: u64 = width.n_bytes()
-    let rem: u64 = out.len() % bytes
+    let rem: u64 = out.len() & (bytes - 1u64)
     if rem != 0u64 {
         let pad: u64 = bytes - rem
-        for _ in 0u64..pad {
+        let i: u64 = 0u64
+        while i < pad {
             out.push_byte(0u8)
+            i = i + 1u64
         }
     }
 }
