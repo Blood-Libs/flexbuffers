@@ -1,0 +1,27 @@
+# flexbuffers (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Google FlexBuffers schema-less zero-copy binary reader, key-deduplicating builder, and JSON bridge
+
+- Version: v0.2.0
+- Package name: flexbuffers
+- Install: `blood pkg add github:Blood-Libs/flexbuffers@v0.2.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/flexbuffers
+- Docs: https://blood-libs.github.io/flexbuffers/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.057 ms vs Rust 0.061 ms (1.06x Rust/Blood)
+- WASM32: Blood 0.082 ms vs Rust 0.112 ms
+- Native ELF: Blood 160.2 KiB vs Rust 305.9 KiB (-48%)
+- Peak RSS: Blood 1856 KiB vs Rust 2024 KiB (-8%)
+
+## Modules (6 source files, 4879 LOC, 30 pub fn)
+- `builder.blood` (996 LOC, 0 pub fn, 2 pub types)
+- `error.blood` (82 LOC, 0 pub fn, 1 pub types)
+- `json.blood` (254 LOC, 9 pub fn, 0 pub types)
+- `reader.blood` (1548 LOC, 3 pub fn, 3 pub types)
+- `types.blood` (546 LOC, 14 pub fn, 5 pub types)
+- `value.blood` (141 LOC, 4 pub fn, 2 pub types)
